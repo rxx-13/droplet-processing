@@ -50,6 +50,45 @@ def literal(text: str) -> Any:
         raise ValueError(f"«{text.strip()}» — не число, не строка, не кортеж и не список") from None
 
 
+def scale_list(text: str) -> list[float] | None:
+    """Список px из текста, в котором размеры заданы в мм списочным выражением вида
+    `[x / 0.0427 for x in [1, 2, 5]]` или `[x * 23.4 for x in [1, 2]]`: значение в мм делится на
+    SCALE_MM_PER_PX (или умножается на px на мм = 1 / SCALE_MM_PER_PX) — получаются px.
+    Допустимо только выражение такого вида по списку или кортежу чисел, без условий.
+    Обычный литерал `[1, 2, 5]` — не выражение мм → None (это уже px, кнопкой не меняется)."""
+    try:
+        tree = ast.parse(text.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    if not (isinstance(tree, ast.ListComp) and len(tree.generators) == 1 and not tree.generators[0].ifs):
+        return None
+    gen = tree.generators[0]
+    if not isinstance(gen.target, ast.Name) or not isinstance(gen.iter, (ast.List, ast.Tuple)) \
+            or not isinstance(tree.elt, ast.BinOp) or not isinstance(tree.elt.op, (ast.Mult, ast.Div)) \
+            or not (isinstance(tree.elt.left, ast.Name) and tree.elt.left.id == gen.target.id):
+        return None
+    factor = _number(tree.elt.right)
+    if factor is None:
+        return None
+    op = tree.elt.op
+    return [float(value) * factor if isinstance(op, ast.Mult) else float(value) / factor
+            for value in _numbers_of(gen.iter.elts)]
+
+
+def _number(node: ast.AST) -> float | None:
+    """Число из узла (Constant или UnaryOp со знаком); None — не число."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)) and _number(node.operand) is not None:
+        return -_number(node.operand) if isinstance(node.op, ast.USub) else _number(node.operand)
+    return None
+
+
+def _numbers_of(nodes: list[ast.AST]) -> list[float]:
+    """Числа из узлов списка/кортежа."""
+    return [v for node in nodes if (v := _number(node)) is not None]
+
+
 def parse_settings(source: str) -> list[Setting]:
     """Значения `ИМЯ = литерал` верхнего уровня из текста файла настроек (всё остальное пропускается)."""
     lines = source.splitlines()

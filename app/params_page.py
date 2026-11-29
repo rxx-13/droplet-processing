@@ -29,11 +29,12 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QLineE
                                QScrollArea, QSlider, QToolButton, QVBoxLayout, QWidget)
 
 from app.scale_dialog import IMAGE_FILTER, ScaleDialog
-from lib.common.config_edit import Setting, SettingsFile, literal, value_text
+from lib.common.config_edit import Setting, SettingsFile, literal, scale_list, value_text
 from lib.common.records import project_path
 
 FLOAT_STEPS = 1000  # число шагов ползунка дробного числа
 MAX_SLIDERS = 4  # ползунки — у кортежей не длиннее этого
+AREA_MM_FIELDS = ("AREA_X", "AREA_HEIGHTS", "AREA_LOW_EDGES")  # у этих полей — кнопка «мм → px»
 FILE_TITLES = {"settings": "settings.py", "thresholds": "thresholds.py"}  # заголовок, если разделов нет
 CHANGED_STYLE = "QLineEdit { background: #fff1b8; }"  # несохранённая правка
 INVALID_STYLE = "QLineEdit { background: #ffc9c9; }"  # ошибка ввода
@@ -187,12 +188,14 @@ class ParamField(QWidget):
     finished = Signal()  # поле доделали: ушли из него или отпустили ползунок (серия правок закончена)
     pick = Signal(str)  # нажали «по кадру» (имя значения)
     scale_requested = Signal()  # нажали «по фото…» у SCALE_MM_PER_PX
+    mm_requested = Signal(str, str)  # нажали «мм → px» (имя значения, текст поля)
 
     def __init__(self, kind: str, setting: Setting) -> None:
         super().__init__()
         self.kind, self.setting = kind, setting
         self.is_text = isinstance(setting.value, str)
         self.is_tuple = isinstance(setting.value, tuple)
+        self.mm_button: QToolButton | None = None  # «мм → px»: у AREA_HEIGHTS / AREA_LOW_EDGES / AREA_X
         label = QLabel(f"<b>{setting.name}</b>" + (f" — {html.escape(setting.comment)}" if setting.comment else ""))
         label.setWordWrap(True)
         label.setToolTip(setting.note or setting.comment)
@@ -227,6 +230,17 @@ class ParamField(QWidget):
             self.scale_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.scale_button.clicked.connect(lambda checked=False: self.scale_requested.emit())
             edit_row.addWidget(self.scale_button)
+        elif kind == "settings" and setting.name in AREA_MM_FIELDS and not self.is_text:
+            self.mm_button = QToolButton()  # размеры можно вводить в мм: мм × SCALE_MM_PER_PX → px
+            self.mm_button.setText("мм → px")
+            self.mm_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            self.mm_button.setToolTip("Поле сейчас — в px. Написать размеры в мм, например\n"
+                                      "    [x / 0.0427 for x in [1, 2, 5]]\n"
+                                      "(значения 1, 2, 5 — мм; 0.0427 — SCALE_MM_PER_PX), нажать — поле станет "
+                                      "[23, 47, 117] px. Правка несохранённая — в файл по «Сохранить настройки»")
+            self.mm_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.mm_button.clicked.connect(lambda checked=False: self.mm_requested.emit(self.setting.name, self.edit.text()))
+            edit_row.addWidget(self.mm_button)
         layout.addLayout(edit_row)
         self.sliders: list[QSlider] = []
         self.ranges: list[tuple[float, float]] = []
@@ -319,6 +333,13 @@ class ParamField(QWidget):
             self.edited.emit(self.kind, self.setting.name, text)
         finally:
             self.sliding = False
+
+def _numbers_text(numbers: list[float], is_tuple: bool) -> str:
+    """Числа -> текст литерала для поля: px пишутся как можно короче (целые — без «.0»)."""
+    texts = [f"{number:g}" for number in numbers]
+    if is_tuple:
+        return "(" + ", ".join(texts) + ("," if len(texts) == 1 else "") + ")"
+    return "[" + ", ".join(texts) + "]"
 
 
 class ParamsPanel(QWidget):
@@ -446,6 +467,7 @@ class ParamsPanel(QWidget):
                 field.finished.connect(self._break_merge)
                 field.pick.connect(self.pick_requested.emit)
                 field.scale_requested.connect(self.measure_scale)
+                field.mm_requested.connect(self.mm_to_px)
                 field.show_text(self.files[kind].text(setting.name), self.files[kind].changed(setting.name))
                 self.form.addWidget(field)
                 self.fields[(kind, setting.name)] = field
@@ -545,6 +567,22 @@ class ParamsPanel(QWidget):
             return
         self.history, self.redo_history, self._merge = [], [], None
         self.history_reset.emit()
+
+    def mm_to_px(self, name: str, text: str) -> None:
+        """«мм → px» у AREA_HEIGHTS / AREA_LOW_EDGES / AREA_X: текст поля — размеры в мм списочным
+        выражением, например `[x / 0.0427 for x in [1, 2, 5]]` (делитель — SCALE_MM_PER_PX в мм/px);
+        вместо выражения встают готовые px (значения × масштаб), правка — как набранная.
+        Не понимает выражение — сообщение, поле не меняется."""
+        field = self.fields[("settings", name)]
+        numbers = scale_list(text)
+        if numbers is None:
+            self.message.emit(f"{name}: размеры в мм — списочным выражением, например "
+                              "[x / 0.0427 for x in [1, 2, 5]]")
+            return
+        new_text = _numbers_text(numbers, field.is_tuple)
+        field.edit.setText(new_text)
+        self._edited("settings", name, new_text)
+        self.message.emit(f"{name} = {new_text} px")
 
     def measure_scale(self) -> None:
         """«по фото…» у SCALE_MM_PER_PX: выбрать фото, отметить отрезок, ввести длину — записать масштаб."""

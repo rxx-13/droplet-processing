@@ -12,11 +12,14 @@ OUTPUT_DIR (результаты Python) или, если попросить (ma
 К каждой строке добавляются эксперимент, источник (Python / MATLAB), запись (rec_name) и все числовые колонки
 таблицы записей (F, cond_num, bag_hight, …; если имя совпало с колонкой результатов — с приставкой table_);
 их подписи — описания колонок из второй строки таблицы.
+Загрузку можно ограничить выбранными высотами областей (heights, мм): файлы других высот не читаются.
+heights_of — какие высоты есть в результатах (по именам файлов областей, без чтения самих файлов).
 Всё чтение форматов результатов — здесь: если выходные файлы изменятся, править только этот файл.
 """
 
 import logging
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +41,8 @@ LABELS = {  # подписи колонок для осей и таблиц
 }
 TEXT_COLUMNS = ("experiment", "source", "record")
 AREA_VARIABLES = ["p_in_area_scale", "area_hight_scale_mm", "area_low_edge_hight_scale_mm"]  # что читать из .mat
+AREA_NAME_HEIGHT = re.compile(r"visota_oblasti_poiska\s+(-?\d+(?:\.\d+)?)\s*mm")  # высота в имени файла области
+HEIGHT_TOLERANCE = 0.05  # мм: в имени файла высота записана с точностью 0.1 мм
 
 
 @dataclass(frozen=True)
@@ -133,10 +138,41 @@ class DataTable:
         return DataTable(columns, labels)
 
 
-def _track_blocks(folder: Path, problems: list[str]) -> list[dict[str, np.ndarray]]:
-    """Уровень tracks: по таблице на файл области <область>.mat (области без траекторий .mat не имеют)."""
+def _area_height(name: str) -> float | None:
+    """Высота области (мм) из имени файла <область>.mat, как в area_file_name; None — имя не по формату."""
+    match = AREA_NAME_HEIGHT.search(name)
+    return float(match.group(1)) if match else None
+
+
+def _height_selected(height: float, heights: list[float]) -> bool:
+    """Входит ли высота области в выбранные (допуск — половина шага 0.1 мм в имени файла)."""
+    return any(abs(height - value) <= HEIGHT_TOLERANCE for value in heights)
+
+
+def _records(source: Source, problems: list[str]) -> Iterator[tuple[EditableTable, int, Any, Path]]:
+    """(таблица, номер строки, запись, папка st4) для записей источника, у которых папка результатов есть;
+    ошибка чтения таблицы — в problems (источник пропускается)."""
+    try:
+        table = EditableTable(source.table_file)
+    except Exception as error:
+        problems.append(f"{source.label}: таблица записей не прочитана: {error}")
+        return
+    for i in range(len(table)):
+        record = table.record(i)
+        folder = record.st4_dir(source.results_dir) if record is not None else None
+        if folder is not None and folder.is_dir():
+            yield table, i, record, folder
+
+
+def _track_blocks(folder: Path, problems: list[str],
+                  heights: list[float] | None = None) -> list[dict[str, np.ndarray]]:
+    """Уровень tracks: по таблице на файл области <область>.mat (области без траекторий .mat не имеют).
+    heights — не None: читать только области этих высот, мм (остальные файлы пропускаются по имени)."""
     blocks = []
     for path in sorted(folder.glob("*.mat")):
+        from_name = _area_height(path.name)
+        if heights is not None and from_name is not None and not _height_selected(from_name, heights):
+            continue  # область другой высоты — файл не читаем
         try:
             mat = loadmat(path, variable_names=AREA_VARIABLES)
             p = np.atleast_2d(np.asarray(mat["p_in_area_scale"], dtype=np.float64))
@@ -145,6 +181,8 @@ def _track_blocks(folder: Path, problems: list[str]) -> list[dict[str, np.ndarra
         except Exception as error:  # чужой или испорченный файл — пропустить и сказать
             problems.append(f"{path}: не прочитан: {error}")
             continue
+        if heights is not None and not _height_selected(height, heights):
+            continue  # высота внутри файла не та, что в имени
         if p.size == 0 or p.shape[1] < 5:
             continue
         n = p.shape[0]
@@ -153,8 +191,10 @@ def _track_blocks(folder: Path, problems: list[str]) -> list[dict[str, np.ndarra
     return blocks
 
 
-def _area_blocks(folder: Path, problems: list[str]) -> list[dict[str, np.ndarray]]:
-    """Уровень areas: таблица из _all_stat.dat (строка на область с траекториями)."""
+def _area_blocks(folder: Path, problems: list[str],
+                 heights: list[float] | None = None) -> list[dict[str, np.ndarray]]:
+    """Уровень areas: таблица из _all_stat.dat (строка на область с траекториями); heights — не None:
+    строки только этих высот, мм."""
     path = folder / "_all_stat.dat"
     if not path.exists():
         return []
@@ -165,29 +205,40 @@ def _area_blocks(folder: Path, problems: list[str]) -> list[dict[str, np.ndarray
         return []
     if stat.size == 0 or stat.shape[1] < 6:
         return []
+    if heights is not None:
+        stat = stat[[_height_selected(height, heights) for height in stat[:, 0]]]
+    if stat.size == 0:
+        return []
     return [{"area_height": stat[:, 0], "area_low_edge": stat[:, 1], "tracks": stat[:, 2], "vx": stat[:, 3],
              "vy": stat[:, 4], "v": np.hypot(stat[:, 3], stat[:, 4]), "r": stat[:, 5]}]
 
 
-def load(sources: list[Source], level: str,
+def heights_of(sources: list[Source]) -> tuple[list[float], list[str]]:
+    """Высоты областей (мм), которые есть в результатах st4 источников, — по именам файлов <область>.mat,
+    без чтения самих файлов (точность 0.1 мм, как в имени). Возвращает высоты по возрастанию и список
+    того, что не прочиталось."""
+    found: set[float] = set()
+    problems: list[str] = []
+    for source in sources:
+        for _, _, _, folder in _records(source, problems):
+            for path in folder.glob("*.mat"):
+                height = _area_height(path.name)
+                if height is not None:
+                    found.add(round(height, 1))
+    return sorted(found), problems
+
+
+def load(sources: list[Source], level: str, heights: list[float] | None = None,
          progress: Callable[[int, int], None] | None = None) -> tuple[DataTable, list[str]]:
-    """Строки уровня level ("tracks" или "areas") из результатов st4 источников sources. Возвращает таблицу
-    и список того, что не прочиталось. progress(сделано, всего) вызывается после каждого источника."""
+    """Строки уровня level ("tracks" или "areas") из результатов st4 источников sources; heights — не None:
+    только области этих высот, мм. Возвращает таблицу и список того, что не прочиталось.
+    progress(сделано, всего) вызывается после каждого источника."""
     read = _track_blocks if level == "tracks" else _area_blocks
     tables, problems = [], []
     for done, source in enumerate(sources, start=1):
-        try:
-            table = EditableTable(source.table_file)
-        except Exception as error:
-            problems.append(f"{source.label}: таблица записей не прочитана: {error}")
-            continue
-        numeric = [h for h in table.headers if table.is_numeric(h)]
-        for i in range(len(table)):
-            record = table.record(i)
-            folder = record.st4_dir(source.results_dir) if record is not None else None
-            if folder is None or not folder.is_dir():
-                continue
-            for block in read(folder, problems):
+        for table, i, record, folder in _records(source, problems):
+            numeric = [h for h in table.headers if table.is_numeric(h)]
+            for block in read(folder, problems, heights):
                 n = len(next(iter(block.values())))
                 columns = {"experiment": np.full(n, source.experiment, dtype=object),
                            "source": np.full(n, source.origin, dtype=object),
