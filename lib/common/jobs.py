@@ -2,6 +2,7 @@
 
 Стадия выполняется той же функцией process_record, что и скрипт стадии в main/ (скрипты не меняются и не
 дублируются); настройки и пороги процесс читает из файлов settings.py и thresholds.py — из сохранённых.
+Если сетка st4 задана в мм, перед вызовом скрипта она переводится в пиксели относительно c_y записи.
 Задание (Job) — запись и цепочка стадий, например st1 → st2 → st4: стадии идут по порядку, ошибка
 останавливает цепочку этой записи (другие записи продолжают). JobRunner держит очередь заданий и запускает
 одновременно не больше workers процессов; stop останавливает всё сразу (процессы завершаются, поэтому
@@ -14,6 +15,7 @@
 
 import importlib.util
 import logging
+import math
 import multiprocessing
 import queue as queue_module
 import traceback
@@ -23,7 +25,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from .records import Record
+from .records import Record, record_setting
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE_SCRIPTS = {"st1": "st1_droplets_separation", "st2": "st2_ptv", "st4": "st4_droplets_in_area"}  # main/*.py
@@ -75,6 +77,19 @@ def run_job(job: Job, messages: Any) -> None:
         try:
             settings = load_module(Path(job.settings_file), "job_settings")
             thresholds = load_module(Path(job.thresholds_file), "job_thresholds")
+            if stage == "st4" and (hasattr(settings, "AREA_LOW_EDGES_MM") or hasattr(settings, "AREA_HEIGHTS_MM")):
+                offsets = getattr(settings, "AREA_LOW_EDGES_MM", ())
+                heights = getattr(settings, "AREA_HEIGHTS_MM", ())
+                if not offsets or not heights:
+                    raise ValueError("задайте AREA_LOW_EDGES_MM и AREA_HEIGHTS_MM")
+                scale = record_setting(job.record, settings, "SCALE_MM_PER_PX")
+                if job.record.cy is None or not math.isfinite(scale) or scale <= 0:
+                    raise ValueError("для областей st4 нужны c_y и положительный масштаб")
+                if any(not math.isfinite(value) for value in offsets) or any(
+                        not math.isfinite(value) or value <= 0 for value in heights):
+                    raise ValueError("границы st4 должны быть конечными, а высоты — положительными")
+                settings.AREA_LOW_EDGES = [job.record.cy - offset / scale for offset in offsets]
+                settings.AREA_HEIGHTS = [height / scale for height in heights]
             script = load_module(ROOT / "main" / f"{STAGE_SCRIPTS[stage]}.py", STAGE_SCRIPTS[stage])
             script.process_record(job.record, settings, thresholds)
         except Exception as error:  # ошибка записи — в сообщение, цепочка этой записи останавливается

@@ -229,6 +229,8 @@ class MainWindow(QMainWindow):
         self.settings, self.thresholds = modules
         self.records.load(self.settings, self.thresholds)
         self.jobs.refresh()
+        if self.tabs.currentWidget() is self.results:
+            self.results.refresh()
         self._update_title()
         self.statusBar().showMessage(f"Эксперимент {name}", STATUS_MS)
 
@@ -292,6 +294,8 @@ class MainWindow(QMainWindow):
             return
         self.records.load(self.settings, self.thresholds)
         self.jobs.refresh()
+        if self.tabs.currentWidget() is self.results:
+            self.results.refresh()
         kept = "; таблица не перечитана — в ней есть несохранённые правки" if self.records.has_changes else ""
         self.statusBar().showMessage("Перечитано" + kept, STATUS_MS)
         self._update_title()

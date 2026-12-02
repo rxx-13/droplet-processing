@@ -4,11 +4,9 @@
 свойства; границы двигаются мышью. Разделы пронумерованы по порядку работы, щелчок по заголовку сворачивает и
 разворачивает раздел.
 Слева:
-    1 Данные         эксперименты из папки experiments/ (их результаты Python) — отметить (щелчок по строке, можно
-                     протянуть мышью); уровень: «траектории в областях» (строка на траекторию в области st4: x, y, мм;
-                     vx, vy, |v|, м/с; r, мкм; высота и нижний край области, мм) или «средние по областям»
-                     (_all_stat.dat); к строкам добавляются параметры записи из таблицы записей (F, cond_num,
-                     bag_hight, …). «Загрузить» — прочитать; после загрузки у эксперимента — сколько записей и строк.
+    1 Данные         отметить эксперименты, выбрать нижнюю границу относительно c_y и высоту области.
+                     «Загрузить» — взять только эту область из записей всех отмеченных экспериментов: по траектории
+                     или по средним записи. К строкам добавляются параметры записи (F, cond_num, bag_hight, …).
     2 Свои колонки   строки «имя = формула», например «U = 0.07*F» — новые колонки для осей и выборки.
     3 Выборка        условия: колонка «равна» выбранным значениям (например, F = 140) или лежит «от–до»; действуют
                      все условия сразу; у каждого — сколько строк остаётся после него.
@@ -46,7 +44,7 @@ import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
@@ -54,7 +52,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from app.jobs_page import CheckPainter
-from lib.analysis.dataset import LEVELS, DataTable, Source, find_sources, load
+from app.st4_results import AreaChoice, AreaPicker, ExperimentAreas
+from lib.analysis.dataset import DataTable, Source, find_sources
 from lib.analysis.formulas import FitResult, computed_columns, evaluate, fit, parameters_of
 from lib.analysis.labplot import write_csv, write_lml
 from lib.analysis.stats import (NORMS, STATISTICS, Condition, Series, binned, histogram, label_value, parse_edges,
@@ -484,6 +483,9 @@ class AnalysisPage(QWidget):
         self.experiments_dir = Path(experiments_dir)
         self.sources: list[Source] = []
         self.source_counts: dict[str, tuple[int, int]] = {}  # эксперимент -> (записей, строк) после загрузки
+        self.area_catalog: list[ExperimentAreas] = []
+        self.area_problems: list[str] = []
+        self._pending_plot_state: dict[str, Any] | None = None
         self.loaded = DataTable()  # прочитанное из файлов
         self.data = DataTable()  # + свои колонки
         self.selection = DataTable()
@@ -513,6 +515,10 @@ class AnalysisPage(QWidget):
         self.view_timer.setSingleShot(True)
         self.view_timer.setInterval(REPLOT_MS)
         self.view_timer.timeout.connect(self.redraw)
+        self.area_timer = QTimer(self)
+        self.area_timer.setSingleShot(True)
+        self.area_timer.setInterval(REPLOT_MS)
+        self.area_timer.timeout.connect(self._refresh_areas)
         self._build()
         self.refresh_sources()
         self.replot()
@@ -611,25 +617,29 @@ class AnalysisPage(QWidget):
         layout.addWidget(splitter)
 
     def _data_section(self) -> Section:
-        """Раздел «1 Данные»: эксперименты, уровень, «Загрузить»."""
+        """Раздел «1 Данные»: эксперименты, одна область, уровень и загрузка."""
         section = Section("1 Данные")
         self.source_list = QListWidget()
         self.source_painter = CheckPainter(self.source_list)  # щелчок по строке, протягивание, Shift
         self.source_list.setMaximumHeight(140)
+        self.source_list.itemChanged.connect(self._sources_changed)
+        self.area_picker = AreaPicker()
+        self.area_picker.changed.connect(self._import_changed)
         self.level = QComboBox()
-        for key, text in LEVELS.items():
+        for key, text in (("tracks", "Траектории области"), ("areas", "Средние по записям")):
             self.level.addItem(text, key)
-        load_button = QPushButton("Загрузить")
-        load_button.clicked.connect(self.load_data)
+        self.level.currentIndexChanged.connect(self._import_changed)
+        self.load_button = QPushButton("Загрузить")
+        self.load_button.clicked.connect(self.load_data)
         refresh = QPushButton("Обновить список")
         refresh.setToolTip("перечитать список экспериментов (папки experiments/)")
         refresh.clicked.connect(self.refresh_sources)
-        self.data_info = QLabel("Отметьте эксперименты и нажмите «Загрузить»")
+        self.data_info = QLabel()
         self.data_info.setWordWrap(True)
         buttons = QHBoxLayout()
-        buttons.addWidget(load_button)
+        buttons.addWidget(self.load_button)
         buttons.addWidget(refresh)
-        for widget in (self.source_list, self.level):
+        for widget in (self.source_list, self.area_picker, self.level):
             section.body.addWidget(widget)
         section.body.addLayout(buttons)
         section.body.addWidget(self.data_info)
@@ -814,44 +824,125 @@ class AnalysisPage(QWidget):
     # ------------------------------------------------------------------ данные и выборка
 
     def refresh_sources(self) -> None:
-        """Список источников: эксперименты папки experiments/ (отмеченные галочки остаются); у загруженных —
-        сколько записей и строк."""
+        """Перечитать список экспериментов и индекс st4, сохраняя флажки."""
         checked = {s.label for s in self.checked_sources()}
         self.sources, problems = find_sources(self.experiments_dir) if self.experiments_dir.is_dir() else ([], [])
-        self.source_list.clear()
-        for source in self.sources:
-            counts = self.source_counts.get(source.experiment)
-            text = source.label if counts is None else f"{source.label}  ·  {counts[0]} зап., {_count(counts[1])} стр."
-            item = QListWidgetItem(text)
-            item.setData(Qt.ItemDataRole.UserRole, source.label)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if source.label in checked else Qt.CheckState.Unchecked)
-            self.source_list.addItem(item)
+        with QSignalBlocker(self.source_list):
+            self.source_list.clear()
+            for source in self.sources:
+                item = QListWidgetItem(source.label)
+                item.setData(Qt.ItemDataRole.UserRole, source.label)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if source.label in checked else Qt.CheckState.Unchecked)
+                self.source_list.addItem(item)
+        self._refresh_areas()
         if problems:
             self.message.emit("; ".join(problems))
+
+    def _sources_changed(self) -> None:
+        """Подождать окончания простановки флажков, затем обновить список областей."""
+        self.area_timer.start()
+        self._import_changed()
+
+    def _refresh_areas(self, preferred: AreaChoice | None = None) -> None:
+        """Собрать доступные размеры и список записей для выбранных экспериментов."""
+        self.area_timer.stop()
+        catalog, problems = [], []
+        sources = self.checked_sources()
+        if sources:
+            QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+            try:
+                for source in sources:
+                    try:
+                        settings_path = self.experiments_dir / source.experiment / "settings.py"
+                        catalog.append(ExperimentAreas.read(source, settings_path, problems))
+                    except Exception as error:  # таблица недоступна или не открывается как xlsx
+                        problems.append(f"{source.label}: {error}")
+            finally:
+                QApplication.restoreOverrideCursor()
+        self.area_catalog, self.area_problems = catalog, problems
+        for problem in problems:
+            log.warning(problem)
+        with QSignalBlocker(self.area_picker):
+            areas = set().union(*(experiment.choices() for experiment in catalog))
+            self.area_picker.set_areas(areas, preferred)
+        self._import_changed()
+
+    def _set_source_counts(self) -> None:
+        """Подписать число записей и строк, не меняя флажки списка."""
+        with QSignalBlocker(self.source_list):
+            for row, source in enumerate(self.sources):
+                counts = self.source_counts.get(source.experiment)
+                label = source.label if counts is None else f"{source.label}  ·  {counts[0]} зап., {_count(counts[1])} стр."
+                self.source_list.item(row).setText(label)
+
+    def _import_changed(self) -> None:
+        """Сбросить предыдущую выборку и обновить доступность загрузки."""
+        if self.source_counts:
+            self.source_counts.clear()
+            self._set_source_counts()
+            self.loaded = DataTable()
+            self.replot()
+        ready = not self.area_timer.isActive() and self.area_picker.choice() is not None
+        self.area_picker.setEnabled(not self.area_timer.isActive())
+        self.load_button.setEnabled(ready)
+        if not self.checked_sources():
+            text = "Отметьте эксперименты"
+        elif self.area_timer.isActive():
+            text = "Чтение областей st4…"
+        elif not self.area_picker.areas:
+            text = "В отмеченных экспериментах нет настроенной сетки или готовых областей st4"
+        elif not ready:
+            text = "Выберите нижнюю границу и высоту области"
+        else:
+            text = "Нажмите «Загрузить»"
+        if not self.area_timer.isActive() and self.area_problems:
+            text += f"\nОшибок чтения: {len(self.area_problems)} (подробно в консоли)"
+        self.data_info.setText(text)
 
     def checked_sources(self) -> list[Source]:
         """Отмеченные источники."""
         return [s for k, s in enumerate(self.sources)
                 if k < self.source_list.count() and self.source_list.item(k).checkState() == Qt.CheckState.Checked]
 
-    def set_checked(self, labels: list[str]) -> None:
-        """Отметить источники с подписями labels, остальные — снять."""
-        for k in range(self.source_list.count()):
-            item = self.source_list.item(k)
-            label = item.data(Qt.ItemDataRole.UserRole)
-            item.setCheckState(Qt.CheckState.Checked if label in labels else Qt.CheckState.Unchecked)
+    def set_checked(self, labels: list[str], preferred: AreaChoice | None = None) -> None:
+        """Отметить источники и восстановить область, если она доступна."""
+        with QSignalBlocker(self.source_list):
+            for k in range(self.source_list.count()):
+                item = self.source_list.item(k)
+                label = item.data(Qt.ItemDataRole.UserRole)
+                item.setCheckState(Qt.CheckState.Checked if label in labels else Qt.CheckState.Unchecked)
+        self._refresh_areas(preferred)
 
     def load_data(self) -> None:
-        """«Загрузить»: прочитать итоговые файлы st4 отмеченных источников выбранного уровня."""
+        """«Загрузить»: взять из каждой записи только выбранную область."""
         sources = self.checked_sources()
         if not sources:
             self.message.emit("Отметьте хотя бы один эксперимент")
             return
+        choice = self.area_picker.choice()
+        if choice is None:
+            self.message.emit("Выберите нижнюю границу и высоту области")
+            return
+        self._refresh_areas(choice)
+        if self.area_picker.choice() != choice:
+            self.message.emit("Выбранная область больше недоступна")
+            return
+        problems: list[str] = []
+        total = sum(len(index.records) for index in self.area_catalog)
+        current = 0
+
+        def progress() -> None:
+            nonlocal current
+            current += 1
+            if current == 1 or current % 5 == 0 or current == total:
+                self.data_info.setText(f"Загрузка результатов: {current} из {total}\n{choice.label}")
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
         QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
         try:
-            self.loaded, problems = load(sources, self.level.currentData(),
-                                         progress=lambda done, total: QApplication.processEvents())
+            level = self.level.currentData()
+            self.loaded = DataTable.concat([index.load(choice, level, problems, progress) for index in self.area_catalog])
         finally:
             QApplication.restoreOverrideCursor()
         experiments = self.loaded.columns.get("experiment", np.array([], dtype=object))
@@ -859,13 +950,18 @@ class AnalysisPage(QWidget):
         self.source_counts = {source.experiment: (len(set(records[experiments == source.experiment])),
                                                   int(np.sum(experiments == source.experiment)))
                               for source in sources}
-        self.refresh_sources()
+        self._set_source_counts()
+        errors = len(problems) + len(self.area_problems)
         self.data_info.setText(f"Загружено строк: {_count(len(self.loaded))}, записей: "
                                f"{sum(n for n, _ in self.source_counts.values())}"
-                               + (f"; не прочитано файлов: {len(problems)} (подробно — в консоли)" if problems else ""))
+                               f"\n{choice.label}"
+                               + (f"\nОшибок чтения: {errors} (подробно в консоли)" if errors else ""))
         for problem in problems:
             log.warning(problem)
         self._apply_columns(force=True)
+        if self._pending_plot_state is not None and len(self.loaded):
+            state, self._pending_plot_state = self._pending_plot_state, None
+            self._restore_plot_state(state)
         self.replot()
 
     def _apply_columns(self, force: bool = False) -> None:
@@ -1160,7 +1256,7 @@ class AnalysisPage(QWidget):
             self.selection = DataTable()
             self.selection_info.setText("")
             self.summary.setText("Данные не загружены.")
-            self._note = "Отметьте эксперименты слева и нажмите «Загрузить»"
+            self._note = "Выберите эксперименты и область st4 в разделе «Данные»"
             return self.redraw()
         self._conditions = self._select()
         self.selection_info.setText(f"в выборке {_count(len(self.selection))} строк из {_count(len(self.data))}")
@@ -1451,6 +1547,13 @@ class AnalysisPage(QWidget):
 
     def state(self) -> dict[str, Any]:
         """Все настройки части (для сохранения в файл .json)."""
+        choice = self.area_picker.choice()
+        sources = [s.label for s in self.checked_sources()]
+        area = [choice.low, choice.height] if choice is not None else None
+        if self._pending_plot_state is not None:
+            state = dict(self._pending_plot_state, sources=sources, area=area)
+            state["combos"] = dict(state.get("combos", {}), level=self.level.currentData())
+            return state
         edits = {name: getattr(self, name).text() for name in
                  ("window_width", "window_count", "window_low", "window_high", "curve_formula", "title", "x_label",
                   "y_label", "x_from", "x_to", "y_from", "y_to", "font_size", "line_width", "marker_size")}
@@ -1459,22 +1562,36 @@ class AnalysisPage(QWidget):
                    "curve_mode", "legend", "palette")}
         checks = {name: getattr(self, name).isChecked() for name in
                   ("log_x", "log_y", "grid", "error_bars", "auto_replot")}
-        return {"sources": [s.label for s in self.checked_sources()], "columns": self.columns_text.toPlainText(),
+        return {"sources": sources, "area": area, "columns": self.columns_text.toPlainText(),
                 "conditions": [row.state() for row in self.rows], "initial": self.initial_values(),
                 "edits": edits, "combos": combos, "checks": checks, "styles": self.styles,
                 "splits": {key: row.state() for key, row in self.split_rows.items()}}
 
     def set_state(self, state: dict[str, Any]) -> None:
-        """Восстановить настройки: источники (и загрузить данные), свои колонки, условия, график, вид кривых.
-        Старые файлы («серии по» — series_by) читаются: это «цвет по»."""
+        """Восстановить источники и область, а после загрузки строк — настройки графика."""
+        area = state.get("area")
+        if area is not None and (not isinstance(area, list) or len(area) != 2):
+            raise ValueError("ожидается пара «нижняя граница, высота»")
+        choice = AreaChoice(*map(float, area)) if area is not None else None
+        with QSignalBlocker(self.level), QSignalBlocker(self.area_picker):
+            level = state.get("combos", {}).get("level")
+            self.level.setCurrentIndex(max(self.level.findData(level), 0))
+            self.area_picker.set_areas(set())
+        self._pending_plot_state = state
+        self.set_checked(state.get("sources", []), choice)
+        self.columns_text.setPlainText(state.get("columns", ""))
+        selected = self.area_picker.choice()
+        if selected is not None and (choice is None or choice == selected):
+            self.load_data()
+        elif choice is not None:
+            self.data_info.setText(f"Сохранённая область недоступна ({choice.label}). Выберите область.")
+
+    def _restore_plot_state(self, state: dict[str, Any]) -> None:
+        """Восстановить условия, график и оформление по колонкам загруженной таблицы."""
         combos = dict(state.get("combos", {}))
         if "series_by" in combos:
             combos.setdefault("color_by", combos.pop("series_by"))
-        self.level.setCurrentIndex(max(self.level.findData(combos.get("level")), 0))
-        self.set_checked(state.get("sources", []))
-        self.columns_text.setPlainText(state.get("columns", ""))
-        if self.checked_sources():
-            self.load_data()
+        combos.pop("level", None)
         for row in list(self.rows):
             self._remove_condition(row)
         for condition in state.get("conditions", []):
@@ -1495,7 +1612,6 @@ class AnalysisPage(QWidget):
                 getattr(self, name).setChecked(checked)
         self.styles = {key: dict(style) for key, style in state.get("styles", {}).items()}
         self.curve_keys = []
-        self.replot()
 
     def _save_state_dialog(self) -> None:
         """«Сохранить настройки…»: в файл .json."""

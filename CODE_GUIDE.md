@@ -589,6 +589,8 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `BACKGROUND_FRAME` | settings | main/st1, `compute_frame` | какой кадр — фон; число или имя колонки таблицы (`record_setting`) |
 | `ERASE_REGIONS` | settings | `RimRemover` (main/st1, `compute_frame`) | вручную закрашиваемые области |
 | `AREA_X` | settings | main/st4 | границы областей по x |
+| `AREA_HEIGHTS_MM` | settings | приложение | высоты областей в мм при запуске st4 из приложения |
+| `AREA_LOW_EDGES_MM` | settings | приложение | отступы нижней границы вверх от `c_y` записи в мм при запуске st4 из приложения |
 | `AREA_HEIGHTS` | settings | main/st4 | высоты областей |
 | `AREA_LOW_EDGES` | settings | main/st4 | положения нижних краёв областей |
 | `MATLAB_RESULTS_DIR` | settings | `RecordPreview`, `RecordsPage`, `sources_of`, tests/compare_with_matlab.py | где результаты MATLAB для сравнения (и для «Обработки результатов») |
