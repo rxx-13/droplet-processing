@@ -587,9 +587,7 @@ def test_settings_panel_orders_sections_and_explains_fields(tmp_path):
         'IMAGES_DIR = "C:/images"  # кадры\n'
         "SCALE_MM_PER_PX = 0.05  # масштаб\n"
         "# ---------- st4: области поиска\n"
-        "AREA_X = (0, 100)  # границы\n"
-        "AREA_HEIGHTS = [10, 20]  # высоты\n"
-        "AREA_LOW_EDGES = [30]  # нижние края\n").encode("utf-8"))
+        "AREA_X = (0, 100)  # границы\n").encode("utf-8"))
     thresholds_path = tmp_path / "thresholds.py"
     thresholds_path.write_bytes((
         "# ---------- st1: удаление рима и крупных брызг\n"
@@ -616,20 +614,6 @@ def test_settings_panel_orders_sections_and_explains_fields(tmp_path):
     assert panel.fields[("settings", "IMAGES_DIR")].hint is not None
     assert field.matches("фиолетовая кайма")  # пояснение участвует в поиске
     assert panel.fields[("settings", "SCALE_MM_PER_PX")].scale_button is not None  # «по фото…»
-
-    # «мм → px» у AREA_HEIGHTS: списочное выражение [x / масштаб for x in [мм...]] даёт px
-    field = panel.fields[("settings", "AREA_HEIGHTS")]
-    assert field.mm_button is not None and panel.fields[("settings", "AREA_LOW_EDGES")].mm_button is not None
-    messages = []
-    panel.message.connect(messages.append)
-    field.edit.setText("[x / 0.05 for x in [1, 2, 5]]")
-    field.mm_button.click()
-    assert field.edit.text() == "[20, 40, 100]"  # 1 мм / 0.05 = 20 px и т. д.
-    assert panel.files["settings"].text("AREA_HEIGHTS") == "[20, 40, 100]" and panel.has_changes
-    assert any("AREA_HEIGHTS = [20, 40, 100] px" in text for text in messages)
-    field.edit.setText("[1, 2, 5]")  # обычный список — это уже px, кнопка не трогает
-    field.mm_button.click()
-    assert field.edit.text() == "[1, 2, 5]" and any("мм" in text for text in messages)
     panel.close()
 
 
@@ -787,9 +771,7 @@ def test_results_processing_loads_st4_selects_plots_and_exports(run, tmp_path):
     _module_file(experiment / "settings.py", vars(run.settings))
     page = AnalysisPage(tmp_path / "experiments")
     page.set_checked(["synth"])
-    page.load_data()  # первое нажатие: список высот областей — по именам файлов st4
-    assert page.height_choices() == [3.0] and not len(page.loaded)  # высота 60 px × масштаб 0.05 мм
-    page.load_data()  # второе: загрузка отмеченных высот
+    page.load_data()
     assert len(page.data) == len(tracks) and "Загружено строк" in page.data_info.text()
     page.kind.setCurrentIndex(page.kind.findData("binned"))  # |v| по окнам r
     page.replot()
@@ -911,8 +893,6 @@ def test_results_processing_loads_st4_selects_plots_and_exports(run, tmp_path):
     for name in ("marker_by", "facet_by"):
         old_file["combos"].pop(name)
     old_file.pop("splits")
-    old_file.pop("heights")  # файл настроек до появления выбора высот
-    old_file.pop("height_choices")
     old_file["checks"].pop("auto_replot")
     fourth = AnalysisPage(tmp_path / "experiments")
     fourth.set_state(old_file)

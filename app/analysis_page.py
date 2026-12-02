@@ -8,9 +8,7 @@
                      протянуть мышью); уровень: «траектории в областях» (строка на траекторию в области st4: x, y, мм;
                      vx, vy, |v|, м/с; r, мкм; высота и нижний край области, мм) или «средние по областям»
                      (_all_stat.dat); к строкам добавляются параметры записи из таблицы записей (F, cond_num,
-                     bag_hight, …). Высоты областей (мм) — списком с флажками: заполняется по именам файлов st4
-                     при первом «Загрузить», загружаются только отмеченные высоты. «Загрузить» — прочитать;
-                     после загрузки у эксперимента — сколько записей и строк.
+                     bag_hight, …). «Загрузить» — прочитать; после загрузки у эксперимента — сколько записей и строк.
     2 Свои колонки   строки «имя = формула», например «U = 0.07*F» — новые колонки для осей и выборки.
     3 Выборка        условия: колонка «равна» выбранным значениям (например, F = 140) или лежит «от–до»; действуют
                      все условия сразу; у каждого — сколько строк остаётся после него.
@@ -56,7 +54,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QColo
                                QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from app.jobs_page import CheckPainter
-from lib.analysis.dataset import LEVELS, DataTable, Source, find_sources, heights_of, load
+from lib.analysis.dataset import LEVELS, DataTable, Source, find_sources, load
 from lib.analysis.formulas import FitResult, computed_columns, evaluate, fit, parameters_of
 from lib.analysis.labplot import write_csv, write_lml
 from lib.analysis.stats import (NORMS, STATISTICS, Condition, Series, binned, histogram, label_value, parse_edges,
@@ -613,39 +611,26 @@ class AnalysisPage(QWidget):
         layout.addWidget(splitter)
 
     def _data_section(self) -> Section:
-        """Раздел «1 Данные»: эксперименты, уровень, высоты областей, «Загрузить»."""
+        """Раздел «1 Данные»: эксперименты, уровень, «Загрузить»."""
         section = Section("1 Данные")
         self.source_list = QListWidget()
-        self.source_painter = CheckPainter(self.source_list, self._sources_changed)  # щелчок по строке, протягивание, Shift
+        self.source_painter = CheckPainter(self.source_list)  # щелчок по строке, протягивание, Shift
         self.source_list.setMaximumHeight(140)
         self.level = QComboBox()
         for key, text in LEVELS.items():
             self.level.addItem(text, key)
-        height_title = QLabel("Высоты областей, мм:")
-        self.height_list = QListWidget()
-        self.height_list.setMaximumHeight(120)
-        self.height_list.setToolTip("высоты областей в результатах (мм); загрузятся только отмеченные. "
-                                    "Список заполняется по именам файлов st4 при первом «Загрузить»")
-        self.height_painter = CheckPainter(self.height_list)  # флажки — как у экспериментов
-        height_buttons = QHBoxLayout()
-        for text, state in (("Все", True), ("Ни одной", False)):
-            button = QPushButton(text)
-            button.setToolTip("отметить все высоты" if state else "снять все высоты")
-            button.clicked.connect(lambda _=False, checked=state: self._check_heights(checked))
-            height_buttons.addWidget(button)
         load_button = QPushButton("Загрузить")
         load_button.clicked.connect(self.load_data)
         refresh = QPushButton("Обновить список")
         refresh.setToolTip("перечитать список экспериментов (папки experiments/)")
-        refresh.clicked.connect(self._refresh_sources)
+        refresh.clicked.connect(self.refresh_sources)
         self.data_info = QLabel("Отметьте эксперименты и нажмите «Загрузить»")
         self.data_info.setWordWrap(True)
         buttons = QHBoxLayout()
         buttons.addWidget(load_button)
         buttons.addWidget(refresh)
-        for widget in (self.source_list, self.level, height_title, self.height_list):
+        for widget in (self.source_list, self.level):
             section.body.addWidget(widget)
-        section.body.addLayout(height_buttons)
         section.body.addLayout(buttons)
         section.body.addWidget(self.data_info)
         return section
@@ -845,11 +830,6 @@ class AnalysisPage(QWidget):
         if problems:
             self.message.emit("; ".join(problems))
 
-    def _refresh_sources(self) -> None:
-        """«Обновить список»: перечитать эксперименты; высоты областей найдутся заново при «Загрузить»."""
-        self.height_list.clear()
-        self.refresh_sources()
-
     def checked_sources(self) -> list[Source]:
         """Отмеченные источники."""
         return [s for k, s in enumerate(self.sources)
@@ -862,66 +842,15 @@ class AnalysisPage(QWidget):
             label = item.data(Qt.ItemDataRole.UserRole)
             item.setCheckState(Qt.CheckState.Checked if label in labels else Qt.CheckState.Unchecked)
 
-    def _sources_changed(self) -> None:
-        """Отметили другие эксперименты — в их результатах могут быть другие высоты: найти заново."""
-        self.height_list.clear()
-        self.data_info.setText("Высоты областей обновятся при «Загрузить»")
-
-    def set_heights(self, heights: list[float], checked: list[float] | None = None) -> None:
-        """Показать высоты областей в списке; checked — какие отметить (None — все)."""
-        checked = heights if checked is None else checked
-        self.height_list.clear()
-        for height in heights:
-            item = QListWidgetItem(f"{float(height):g}")
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if round(float(height), 1) in {round(float(v), 1) for v in checked}
-                               else Qt.CheckState.Unchecked)
-            self.height_list.addItem(item)
-
-    def checked_heights(self) -> list[float]:
-        """Отмеченные высоты областей, мм."""
-        return [round(float(self.height_list.item(i).text()), 1) for i in range(self.height_list.count())
-                if self.height_list.item(i).checkState() == Qt.CheckState.Checked]
-
-    def height_choices(self) -> list[float]:
-        """Все высоты в списке (отмеченные и снятые), мм."""
-        return [round(float(self.height_list.item(i).text()), 1) for i in range(self.height_list.count())]
-
-    def find_heights(self) -> list[float]:
-        """Найти высоты областей в результатах отмеченных экспериментов (по именам файлов st4) и показать
-        списком, все отмечены. Пусто — областей нет."""
-        heights, problems = heights_of(self.checked_sources())
-        self.set_heights(heights)
-        for problem in problems:
-            log.warning(problem)
-        return heights
-
-    def _check_heights(self, checked: bool) -> None:
-        """Отметить или снять все высоты."""
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        for i in range(self.height_list.count()):
-            self.height_list.item(i).setCheckState(state)
-
     def load_data(self) -> None:
-        """«Загрузить»: если список высот ещё не заполнен — найти высоты по именам файлов st4 (загрузка —
-        следующим нажатием); иначе прочитать файлы st4 только отмеченных высот."""
+        """«Загрузить»: прочитать итоговые файлы st4 отмеченных источников выбранного уровня."""
         sources = self.checked_sources()
         if not sources:
             self.message.emit("Отметьте хотя бы один эксперимент")
             return
-        if self.height_list.count() == 0:
-            if not self.find_heights():
-                self.message.emit("В результатах отмеченных экспериментов нет областей st4")
-                return
-            self.data_info.setText("Найдены высоты областей — отметьте нужные и нажмите «Загрузить» ещё раз")
-            return
-        heights = self.checked_heights()
-        if not heights:
-            self.message.emit("Отметьте хотя бы одну высоту области (или нажмите «Все»)")
-            return
         QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
         try:
-            self.loaded, problems = load(sources, self.level.currentData(), heights,
+            self.loaded, problems = load(sources, self.level.currentData(),
                                          progress=lambda done, total: QApplication.processEvents())
         finally:
             QApplication.restoreOverrideCursor()
@@ -932,8 +861,7 @@ class AnalysisPage(QWidget):
                               for source in sources}
         self.refresh_sources()
         self.data_info.setText(f"Загружено строк: {_count(len(self.loaded))}, записей: "
-                               f"{sum(n for n, _ in self.source_counts.values())}, высот: "
-                               f"{len(heights)} из {self.height_list.count()}"
+                               f"{sum(n for n, _ in self.source_counts.values())}"
                                + (f"; не прочитано файлов: {len(problems)} (подробно — в консоли)" if problems else ""))
         for problem in problems:
             log.warning(problem)
@@ -1532,29 +1460,19 @@ class AnalysisPage(QWidget):
         checks = {name: getattr(self, name).isChecked() for name in
                   ("log_x", "log_y", "grid", "error_bars", "auto_replot")}
         return {"sources": [s.label for s in self.checked_sources()], "columns": self.columns_text.toPlainText(),
-                "heights": self.checked_heights(), "height_choices": self.height_choices(),
                 "conditions": [row.state() for row in self.rows], "initial": self.initial_values(),
                 "edits": edits, "combos": combos, "checks": checks, "styles": self.styles,
                 "splits": {key: row.state() for key, row in self.split_rows.items()}}
 
     def set_state(self, state: dict[str, Any]) -> None:
-        """Восстановить настройки: источники и высоты областей (и загрузить данные), свои колонки, условия,
-        график, вид кривых. Старые файлы («серии по» — series_by) читаются: это «цвет по»; файлы без
-        высот — загружаются все высоты."""
+        """Восстановить настройки: источники (и загрузить данные), свои колонки, условия, график, вид кривых.
+        Старые файлы («серии по» — series_by) читаются: это «цвет по»."""
         combos = dict(state.get("combos", {}))
         if "series_by" in combos:
             combos.setdefault("color_by", combos.pop("series_by"))
         self.level.setCurrentIndex(max(self.level.findData(combos.get("level")), 0))
         self.set_checked(state.get("sources", []))
         self.columns_text.setPlainText(state.get("columns", ""))
-        choices = state.get("height_choices")
-        if not choices:  # старый файл без высот или настройки до первой загрузки: все высоты
-            choices, problems = heights_of(self.checked_sources())
-            for problem in problems:
-                log.warning(problem)
-            self.set_heights(choices)
-        else:
-            self.set_heights(choices, state.get("heights", choices))
         if self.checked_sources():
             self.load_data()
         for row in list(self.rows):

@@ -152,9 +152,7 @@ run.py → MainWindow (window.py)                  две части: «Обра
 ├─ ResultsPage (results_page.py)                 вкладка «Результаты»
 │     draw_tracks ← ptv_unfiltered.mat; _all_stat.dat; draw_area ← tracks_in_area, границы области из её .mat
 └─ AnalysisPage (analysis_page.py)               часть «Обработка результатов» (от эксперимента не зависит)
-      find_sources, heights_of, load (lib/analysis/dataset.py) ← итоговые .mat / .dat st4 + параметры записей
-                                              из таблиц; heights_of — высоты областей по именам файлов,
-                                              load — только отмеченных высот
+      find_sources, load (lib/analysis/dataset.py) ← итоговые .mat / .dat st4 + параметры записей из таблиц
       computed_columns (lib/analysis/formulas.py)    свои колонки «имя = формула»
       ConditionRow → Condition.mask; window_edges; split / split_intervals (графики рядом → цвет → маркер) →
       histogram / binned / points (lib/analysis/stats.py) → Drawn (кривая: график, подпись, вид) → _draw
@@ -255,9 +253,6 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `Setting` | значение файла настроек: имя, текст, значение, комментарии, раздел, место в файле | `parse_settings` | — | — |
 | `_char_column` | номер символа в строке по смещению в байтах (так считает ast) | `parse_settings` | — | — |
 | `literal` | текст литерала Python → значение (ошибка — понятный текст) | `SettingsFile`, `ParamField`, `ParamsPanel` | — | — |
-| `scale_list` | px из списочного выражения вида `[x / 0.0427 for x in [1, 2, 5]]` (мм → px) | `ParamField.mm_to_px`, tests | `_number`, `_numbers_of` | — |
-| `_number` | число из узла ast (Constant/Num/UnaryOp) | `scale_list`, `_numbers_of` | — | — |
-| `_numbers_of` | числа из узлов списка/кортежа | `scale_list` | `_number` | — |
 | `parse_settings` | значения `ИМЯ = литерал` с комментариями и разделами из текста файла | `SettingsFile` | `Setting`, `_char_column` | — |
 | `value_text` | значение → текст литерала (строки с «\\» — как r"...") | `ParamField`, tests | — | — |
 | `kind_of` | вид значения словами: число, строка, кортеж, список | `SettingsFile.set_text` | — | — |
@@ -314,13 +309,9 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `DataTable.take` | строки по маске | `select`, `split`, `split_intervals` | — | — |
 | `DataTable.unique` | разные значения колонки | `split`, `SplitRow`, `ConditionRow`, `AnalysisPage` | — | — |
 | `DataTable.concat` | таблицы друг под другом | `load`, `AnalysisPage.series_table` | — | — |
-| `_area_height` | высота области (мм) из имени файла `<область>.mat` | `_track_blocks`, `heights_of` | — | — |
-| `_height_selected` | входит ли высота области в выбранные (допуск 0.05 мм — половина шага 0.1 мм в имени) | `_track_blocks`, `_area_blocks` | — | — |
-| `_records` | таблица, номер строки, запись и папка st4 для записей источника (ошибка таблицы — в problems) | `load`, `heights_of` | `EditableTable`, `Record.st4_dir` | — |
-| `_track_blocks` | траектории в областях из `<область>.mat` записи; heights — только области выбранных высот (мм) | `load` | `_area_height`, `_height_selected` | st4: p_in_area_scale |
-| `_area_blocks` | области из `_all_stat.dat` записи; heights — только строки выбранных высот (мм) | `load` | `load_dat`, `_height_selected` | st4: _all_stat |
-| `heights_of` | высоты областей (мм) в результатах st4 источников — по именам файлов, без чтения .mat; что не прочиталось | `AnalysisPage.find_heights`, `AnalysisPage.set_state`, tests | `_records`, `_area_height` | — |
-| `load` | строки выбранного уровня из результатов st4 источников + параметры записей; heights — только области выбранных высот (мм) | `AnalysisPage.load_data`, tests | `_records`, `_track_blocks`, `_area_blocks`, `DataTable.concat` | — |
+| `_track_blocks` | траектории в областях из `<область>.mat` записи | `load` | — | st4: p_in_area_scale |
+| `_area_blocks` | области из `_all_stat.dat` записи | `load` | `load_dat` | st4: _all_stat |
+| `load` | строки выбранного уровня из результатов st4 источников + параметры записей | `AnalysisPage.load_data`, tests | `EditableTable`, `Record.st4_dir`, `_track_blocks`, `_area_blocks`, `DataTable.concat` | — |
 
 ### [lib/analysis/stats.py](lib/analysis/stats.py) — выборка, окна, распределения
 
@@ -554,9 +545,8 @@ run.py → MainWindow (window.py)                  две части: «Обра
     порядок разделов — `section_rank` и `SECTION_ORDER`: общие (файлы, записи, съёмка) → st1 → st2 → st4 →
     графики; `pick_requested` — нажали «по кадру» у SURFACE_ROW);
     `ParamField` — поле значения с ползунками (`slider_range`, `number_text`, `_numbers`; `pick` — кнопка
-    «по кадру» у SURFACE_ROW; `mm_to_px` — «мм → px» у AREA_HEIGHTS/AREA_LOW_EDGES/AREA_X: списочное
-    выражение `[x / 0.0427 for x in [1, 2, 5]]` считает px); практические пояснения к значениям — `HINTS`,
-    подпись `hint` (что меняется на кадре и в какую сторону крутить; поиск их учитывает);
+    «по кадру» у SURFACE_ROW); практические пояснения к значениям — `HINTS`, подпись `hint` (что меняется
+    на кадре и в какую сторону крутить; поиск их учитывает);
   - [jobs_page.py](app/jobs_page.py): `CheckPainter` — флажки в списках как выделение в проводнике (щелчок по
     строке, протягивание мышью, Shift — диапазон; и в списке экспериментов «Обработки результатов»);
     `JobsPage` — вкладка «Запуск» (`refresh`, `set_checked`, `start`, `stop`,
@@ -566,11 +556,8 @@ run.py → MainWindow (window.py)                  две части: «Обра
   - [analysis_page.py](app/analysis_page.py): `AnalysisPage` — часть «Обработка результатов», раскладка как
     в LabPlot (`_build`, `_panel`): слева данные, в середине кнопка «Перестроить график» с флажком «строить
     сразу после правок», сводка (`_summary`), график и таблица, справа свойства; разделы — `Section`
-    (сворачиваются). Источники (`refresh_sources`, `_refresh_sources`, `checked_sources`, `set_checked`), высоты областей
-    (`find_heights` — по именам файлов st4, `set_heights`, `checked_heights`, `height_choices`,
-    `_check_heights`, `_sources_changed`; в файл настроек — `heights` и `height_choices`), загрузка (`load_data`
-    — только отмеченных высот, `_fill_columns`), свои колонки (`_apply_columns`), выборка (`ConditionRow`
-    с числом оставшихся строк,
+    (сворачиваются). Источники (`refresh_sources`, `checked_sources`, `set_checked`), загрузка (`load_data`,
+    `_fill_columns`), свои колонки (`_apply_columns`), выборка (`ConditionRow` с числом оставшихся строк,
     `add_condition`, `_select`), разделения (`SplitRow`: колонка и «по значениям» / «по интервалам» /
     «по своим границам», `edges`, `groups`, `describe`), кривые (`_split` → `Drawn`: график, подпись, номера
     цвета и маркера; вид — `_look`, правки — `styles`, `set_style`, `reset_styles`, список — `_fill_curve_table`,

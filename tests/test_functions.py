@@ -17,19 +17,19 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.formatting.rule import ColorScaleRule
 from openpyxl.styles import PatternFill
 
-from lib.analysis.dataset import DataTable, Source, find_sources, heights_of, load
+from lib.analysis.dataset import DataTable, find_sources, load
 from lib.analysis.formulas import computed_columns, evaluate, fit, names_in, parameters_of
 from lib.analysis.labplot import write_csv, write_lml
 from lib.analysis.stats import (Condition, binned, histogram, parse_edges, select, split, split_intervals,
                                 window_edges)
-from lib.common.config_edit import SettingsFile, current_experiment, scale_list, set_current_experiment, value_text
-from lib.common.files import last_number_in_name, save_dat, save_mat
+from lib.common.config_edit import SettingsFile, current_experiment, set_current_experiment, value_text
+from lib.common.files import last_number_in_name, save_dat
 from lib.common.records import PROJECT_DIR, project_path, read_records, record_setting
 from lib.common.table_edit import EditableTable, TableSaveError
 from lib.st1 import image_ops as ops
 from lib.st1.piv import PivGrid, PivResult, filter_piv, median_ignoring_nan
 from lib.st2.tracking import PolyFit
-from lib.st4.areas import area_file_name, px_per_frame_to_m_per_s, px_to_mm, segments_intersect
+from lib.st4.areas import px_per_frame_to_m_per_s, px_to_mm, segments_intersect
 
 
 # ------------------------------------------------------------------ файлы и таблица
@@ -59,18 +59,6 @@ def _table(path, headers, rows):
         ws.append(row)
     wb.save(path)
     return path
-
-
-def test_scale_list_turns_mm_expression_into_px():
-    """«мм → px»: списочное выражение [x / масштаб for x in [мм...]] даёт px; обычный список — None (не трогать)."""
-    assert scale_list("[x / 0.05 for x in [1, 2, 5]]") == [20.0, 40.0, 100.0]
-    assert scale_list("[x * 20 for x in [1, 2]]") == [20.0, 40.0]  # px на мм = 1 / SCALE_MM_PER_PX
-    assert scale_list("[x / 0.05 for x in (3, 10)]") == [60.0, 200.0]  # кортеж тоже годится
-    assert scale_list("[x / 0.05 for x in []]") == []
-    assert scale_list("[1, 2, 5]") is None  # обычный список — уже px
-    assert scale_list("[x / 0.05 for x in [1, 2]] if x") is None  # условие — не по формату
-    assert scale_list("[x / s for x in [1]]") is None  # делитель — имя, а не число
-    assert scale_list("[2 * x for x in [1, 2]]") is None  # множитель слева, а не справа
 
 
 def test_records_accept_both_column_spellings_and_both_path_layouts(tmp_path):
@@ -142,26 +130,6 @@ def test_example_experiment_has_results_with_visible_dependencies():
     low, high = first & (c["area_low_edge"] < 3), first & (c["area_low_edge"] > 35)
     assert low.sum() > 3 * high.sum() and c["vy"][low].mean() > c["vy"][high].mean()  # выше — капель меньше, медленнее
     assert np.isnan(c["bag_hight"][first]).any() and len(load(examples, "areas")[0]) > 300
-
-
-def test_results_import_takes_only_chosen_area_heights(tmp_path):
-    """Высоты областей — в именах файлов st4 (мм, с точностью 0.1); загружаются только выбранные."""
-    results, folder = tmp_path / "results", tmp_path / "results" / "st4" / "rec1_output_st4"
-    folder.mkdir(parents=True)
-    for height in (1.0, 3.0):  # высоты областей, мм (в настройках — px × масштаб)
-        save_mat(folder / f"{area_file_name(height, 5.0)}.mat",
-                 p_in_area_scale=np.array([[1.0, 2.0, 3.0, 4.0, 5.0]]),
-                 area_hight_scale_mm=height, area_low_edge_hight_scale_mm=5.0)
-    save_dat(folder / "_all_stat.dat", np.array([[1.0, 5.0, 10, 1, 1, 2], [3.0, 5.0, 10, 1, 1, 2]]))
-    table = _table(tmp_path / "table.xlsx", ["rec_name", "images_path_side"], [["rec1", "rec1"]])
-    source = Source("exp", "Python", table, results)
-
-    heights, problems = heights_of([source])
-    assert heights == [1.0, 3.0] and not problems
-    tracks, problems = load([source], "tracks", heights=[3.0])
-    assert not problems and len(tracks) == 1 and set(tracks.columns["area_height"]) == {3.0}
-    areas, problems = load([source], "areas", heights=[1.0])
-    assert not problems and len(areas) == 1 and list(areas.columns["area_height"]) == [1.0]
 
 
 def test_records_selection_by_condition_and_name(tmp_path):
