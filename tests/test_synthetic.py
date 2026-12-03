@@ -309,6 +309,48 @@ def test_app_opens_records_shows_every_view_and_saves_the_table(run, tmp_path):
     window.close()
 
 
+def test_saving_reselects_the_record_and_applies_a_deferred_table_path(run, tmp_path):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from app.window import MainWindow
+
+    application = QApplication.instance() or QApplication([])
+    table = tmp_path / "table.xlsx"
+    new_table = tmp_path / "other.xlsx"
+    workbook = load_workbook(run.settings.TABLE_FILE)
+    for name in ("rec2", "rec3"):
+        workbook.active.append([1, name, name, 1, 1, 5000, 0, 400])
+    workbook.save(table)
+    workbook.active.delete_rows(3, 2)
+    workbook.save(new_table)
+
+    images = tmp_path / "images"
+    for name in ("rec1", "rec2", "rec3"):
+        directory = images / name
+        directory.mkdir(parents=True)
+        shutil.copyfile(Path(run.settings.IMAGES_DIR) / "rec1" / "rec1_0001.png", directory / "frame1.png")
+    settings = _module_file(tmp_path / "settings.py", {**vars(run.settings), "TABLE_FILE": str(table),
+                                                     "IMAGES_DIR": str(images), "OUTPUT_DIR": str(tmp_path / "out")})
+    thresholds = _module_file(tmp_path / "thresholds.py", vars(THRESHOLDS))
+    window = MainWindow(settings, thresholds, workers=0)
+    page = window.records
+    page.open_record(1, 1)
+    page.set_value(page.table.column("rec_name"), None, [0])
+    assert window.save()
+    assert page.i == 0 and page.table.name(page.i) == page.frames.paths[0].parent.name == "rec2"
+
+    page.set_value(page.table.column("rim"), 4200, [0])
+    page.params.set_text("settings", "TABLE_FILE", repr(str(new_table)))
+    page.apply_parameters()
+    assert page.table.path == Path(page.settings.TABLE_FILE) == table
+    assert window.save()
+    application.processEvents()
+    assert page.table.path == Path(page.settings.TABLE_FILE) == new_table and page.table.name(page.i) == "rec3"
+    assert load_workbook(table).active["F4"].value == 4200
+    window.close()
+
+
 def test_app_opens_record_with_missing_table_values_and_shows_the_reason(run, tmp_path):
     """Настройка задана колонкой таблицы (surface_row, fps), а в строке записи пусто: запись всё равно
     открывается на виде 1, причина видна в окне, расчёт видов 2–5 отключается — и не остаётся кадр
@@ -656,10 +698,13 @@ def test_app_runs_stages_like_main_scripts_and_shows_results(run, tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # окно без экрана
     from PySide6.QtWidgets import QApplication
 
+    from app.st4_results import AreaChoice
     from app.window import MainWindow
 
     application = QApplication.instance() or QApplication([])
-    settings = _module_file(tmp_path / "settings.py", {**vars(run.settings), "OUTPUT_DIR": str(tmp_path / "out")})
+    settings = _module_file(tmp_path / "settings.py", {**vars(run.settings), "OUTPUT_DIR": str(tmp_path / "out"),
+                                                     "AREA_HEIGHTS_MM": [3.0],
+                                                     "AREA_LOW_EDGES_MM": [12.5, 8.0, 3.5]})
     thresholds = _module_file(tmp_path / "thresholds.py", vars(THRESHOLDS))
     window = MainWindow(settings, thresholds, workers=0)
     jobs, results = window.jobs, window.results
@@ -683,13 +728,25 @@ def test_app_runs_stages_like_main_scripts_and_shows_results(run, tmp_path):
         assert all(np.array_equal(a, b, equal_nan=True) for a, b in zip(ours, theirs))
     assert (run.record.st4_dir(out) / "_all_stat.dat").read_bytes() == (run.st4 / "_all_stat.dat").read_bytes()
     assert window.records.list.item(0, 4).text() == "✓"  # отметка «есть st4» на «Записях»
+    binding = files.particle_frames(run.record.st1_dir(out) / "particles.mat")
+    assert binding and binding[:2] == (2, N_FRAMES + 1) and len(binding[2]) == N_FRAMES
 
     window.tabs.setCurrentWidget(results)
-    assert results.tracks_info.text().startswith("траекторий") and results.summary.rowCount() == 3
-    results.summary.selectRow(1)
-    assert results.area_table.rowCount() >= 5 and "траекторий" in results.area_info.text()
-    results.summary.selectRow(0)
-    results.refresh()  # вкладку открыли ещё раз: первая строка уже выделена, а картинка всё равно рисуется
+    assert results.tracks_info.text().startswith("траекторий")
+    results.tabs.setCurrentIndex(1)
+    assert results.area_records.rowCount() == 1 and results.area_picker.choice() is None
+    choice = AreaChoice(8.0, 3.0)
+    results.area_picker.low.setCurrentIndex(results.area_picker.low.findData(choice.low))
+    assert results.area_picker.choice() == choice and results.area_table.rowCount() >= 5
+    assert "сохранённый st4" in results.area_info.text()
+    results.refresh()
+    assert results.area_picker.choice() == choice and results.area_table.rowCount() >= 5
+
+    folder = run.record.st4_dir(out)
+    for extension in ("mat", "dat"):
+        (folder / f"{choice.filename}.{extension}").unlink()
+    results.refresh()
+    assert "пересчитано из st2" in results.area_info.text()
     assert len(results.area_figure.axes) == 2 and results.area_table.rowCount() >= 5
 
     jobs.start()
@@ -741,6 +798,12 @@ def test_app_shows_saved_st1_results_without_recomputing(run):
     page.go(1)  # файл 1 — фон, вне диапазона записи
     assert "вне диапазона" in page.info.text()
 
+    page.set_value(page.table.column("start_frame"), 1, [0])
+    page.set_value(page.table.column("fin_frame"), N_FRAMES, [0])
+    page.go(3)
+    assert "другого диапазона кадров" in page.info.text()
+    page.discard()
+
     page.source_box.setCurrentIndex(page.source_box.findData("compute"))  # «считать с текущими настройками»
     page.set_view("droplets")
     page.go(3)
@@ -753,6 +816,7 @@ def test_results_processing_loads_st4_selects_plots_and_exports(run, tmp_path):
     from PySide6.QtWidgets import QApplication
 
     from app.analysis_page import AnalysisPage
+    from app.st4_results import AreaChoice
     from lib.analysis.dataset import Source, load
 
     application = QApplication.instance() or QApplication([])  # noqa: F841 — нужно окну
@@ -771,20 +835,34 @@ def test_results_processing_loads_st4_selects_plots_and_exports(run, tmp_path):
     _module_file(experiment / "settings.py", vars(run.settings))
     page = AnalysisPage(tmp_path / "experiments")
     page.set_checked(["synth"])
+    assert page.area_picker.choice() is None
+    choice = AreaChoice(low=8.0, height=3.0)
+    page.set_checked(["synth"], preferred=choice)
     page.load_data()
-    assert len(page.data) == len(tracks) and "Загружено строк" in page.data_info.text()
+    area_mask = (tracks.columns["area_low_edge"] == choice.low) & (tracks.columns["area_height"] == choice.height)
+    selected_tracks = tracks.take(area_mask)
+    assert len(page.data) == len(selected_tracks) < len(tracks) and "Загружено строк" in page.data_info.text()
+    assert set(page.data.columns["area_source"]) == {"st4"}
+    assert np.allclose(page.data.columns["vx"], selected_tracks.columns["vx"])
     page.kind.setCurrentIndex(page.kind.findData("binned"))  # |v| по окнам r
     page.replot()
-    assert page.series and np.nansum(page.series[0].count) == len(tracks)
-    row = page.add_condition()  # выборка: одна область
-    row.column.setCurrentIndex(row.column.findText("area_low_edge"))
-    row.select_values([row.values.item(0).text()])
+    assert page.series and np.nansum(page.series[0].count) == len(selected_tracks)
+    row = page.add_condition()  # исключить самые мелкие капли выбранной области
+    row.column.setCurrentIndex(row.column.findText("r"))
+    row.mode.setCurrentIndex(1)
+    row.low.setText(str(float(page.data.unique("r")[1])))
     page.color_by.setCurrentIndex(page.color_by.findData("record"))
     page.replot()
-    assert 0 < len(page.selection) < len(tracks) and page.series[0].label == "record = rec1"
+    assert 0 < len(page.selection) < len(selected_tracks) and page.series[0].label == "record = rec1"
     page.kind.setCurrentIndex(page.kind.findData("histogram"))
     page.replot()
     assert np.sum(page.series[0].count) == len(page.selection)
+    label = page.figure.axes[0].get_ylabel()
+    page.norm.setCurrentIndex(page.norm.findData("fraction"))
+    page.redraw()
+    assert page.figure.axes[0].get_ylabel() == label and np.sum(page.series[0].y) == len(page.selection)
+    page.replot()
+    assert page.figure.axes[0].get_ylabel() != label and np.isclose(np.sum(page.series[0].y), 1)
     page.columns_text.setPlainText("speed2 = 2*v")  # своя колонка — сразу в списках колонок
     page.replot()
     assert page.x_column.findData("speed2") >= 0 and not page.columns_info.text()
@@ -818,17 +896,17 @@ def test_results_processing_loads_st4_selects_plots_and_exports(run, tmp_path):
     for row in list(page.rows):
         page._remove_condition(row)
     page.color_by.setCurrentIndex(page.color_by.findData("record"))
-    page.marker_by.setCurrentIndex(page.marker_by.findData("area_low_edge"))
+    page.marker_by.setCurrentIndex(page.marker_by.findData("r"))
     page.replot()
-    n_low = len(page.selection.unique("area_low_edge"))
-    assert n_low == 3 and len(page.drawn) == n_low and len({d.marker for d in page.drawn}) == n_low
-    assert "маркер и линия — area_low_edge (3)" in page.summary.text() and page.curve_table.rowCount() == n_low
+    n_r = len(page.selection.unique("r"))
+    assert n_r > 1 and len(page.drawn) == n_r and len({d.marker for d in page.drawn}) == n_r
+    assert f"маркер и линия — r ({n_r})" in page.summary.text() and page.curve_table.rowCount() == n_r
     page.marker_by.setCurrentIndex(page.marker_by.findData(""))
-    page.facet_by.setCurrentIndex(page.facet_by.findData("area_low_edge"))
+    page.facet_by.setCurrentIndex(page.facet_by.findData("r"))
     page.replot()
     shown = [ax for ax in page.figure.axes if ax.axison]
-    assert len(shown) == n_low and len({d.panel for d in page.drawn}) == n_low
-    page.color_by.setCurrentIndex(page.color_by.findData("area_low_edge"))  # кривых: по одной на графике
+    assert len(shown) == n_r and len({d.panel for d in page.drawn}) == n_r
+    page.color_by.setCurrentIndex(page.color_by.findData("r"))
     page.facet_by.setCurrentIndex(page.facet_by.findData(""))
     page.replot()
     hidden = page.drawn[0].key
@@ -898,6 +976,8 @@ def test_results_processing_loads_st4_selects_plots_and_exports(run, tmp_path):
     fourth.set_state(old_file)
     assert fourth.color_by.currentData() == "r"
     assert fourth.split_rows["color"].mode.currentData() == "values"  # старый файл — по значениям
+    for widget in (page, again, third, fourth):
+        widget.close()
     assert not fourth.auto_replot.isChecked()
 
 
@@ -1045,3 +1125,4 @@ def test_check_painter_toggles_by_row_click_drag_and_shift():
     assert checked() == [True] * 6
     QTest.mouseClick(view.viewport(), left, none, at(0))  # повторный щелчок снимает
     assert checked()[0] is False
+    view.close()

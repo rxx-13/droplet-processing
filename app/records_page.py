@@ -66,7 +66,7 @@ from app.params_page import CHANGED_STYLE, INVALID_STYLE, ParamsPanel
 from app.table_editor import TableEditor
 from app.undo import UndoManager
 from lib.common import files
-from lib.common.records import COLUMN_NAMES, Record, project_path, record_setting
+from lib.common.records import COLUMN_NAMES, Record, _integer, project_path, record_setting
 from lib.common.table_edit import EditableTable, TableSaveError, format_value, same_value
 from lib.st1.preview import COMPUTED_VIEWS, VIEWS, FrameResult, SavedResults
 
@@ -197,6 +197,8 @@ class RecordsPage(QWidget):
         self.saved: SavedResults | None = None  # результаты st1 текущей записи (читаются при первом показе)
         self.saved_key: tuple | None = None  # (файл, время записи) прочитанных результатов
         self.saved_error = ""
+        self.legacy_ranges: dict[tuple[Path, int], tuple[int | None, int | None]] = {}
+        self.matlab_file: tuple[Path, int] | None = None
         self.waiting = False  # показан исходный кадр, потому что нужный вид ещё считается
         self.wanted: list[int] = []  # кадры, поставленные в фоновый расчёт
         self.rest_pending = False  # кадры впрок поставить в расчёт, когда посчитается текущий
@@ -460,13 +462,15 @@ class RecordsPage(QWidget):
         """Применить правки панели «Настройки» (после короткой паузы): пересчитать кадр; если поменялись пути —
         перечитать таблицу, кадры записи, отметки результатов."""
         settings, thresholds = self.params.working()
-        old, self.settings, self.thresholds = self.settings, settings, thresholds
-        if Path(settings.TABLE_FILE) != Path(old.TABLE_FILE):
+        old = self.settings
+        loaded_path = self.table.path if self.table is not None else project_path(old.TABLE_FILE)
+        if project_path(settings.TABLE_FILE) != loaded_path:
             if self.has_changes:
                 self.message.emit("Таблица не сменена: в ней несохранённые правки — сначала сохраните их")
             else:
                 self._open_experiment(settings, thresholds)
             return
+        self.settings, self.thresholds = settings, thresholds
         paths = ("IMAGES_DIR", "OUTPUT_DIR", "MATLAB_RESULTS_DIR")
         if any(getattr(settings, name, None) != getattr(old, name, None) for name in paths) and self.i >= 0:
             self._fill_list()
@@ -477,11 +481,15 @@ class RecordsPage(QWidget):
     def _open_experiment(self, settings: Any, thresholds: Any) -> None:
         """Таблица, список, поля и текущая запись для настроек settings и порогов thresholds. Если в той же
         таблице есть несохранённые правки, она не перечитывается."""
-        self.settings, self.thresholds = settings, thresholds
         path = project_path(settings.TABLE_FILE)
         same_table = self.table is not None and self.table.path == path
+        if not same_table and self.has_changes:
+            self.message.emit("Таблица не сменена: в ней несохранённые правки — сначала сохраните их")
+            return
+        self.settings, self.thresholds = settings, thresholds
         old_i, old_number = self.i, self.number
         old_table = self.table
+        key = old_table.row_key(old_i) if same_table and 0 <= old_i < len(old_table) else None
         if not (same_table and self.table.dirty):
             try:
                 self.table = EditableTable(path)
@@ -504,8 +512,8 @@ class RecordsPage(QWidget):
             self._fill_form()
             self.table_reloaded.emit()
             return
-        i = min(max(old_i, 0), len(self.table) - 1) if same_table else 0
-        self._select(i, old_number if same_table and i == old_i else None)
+        i = self.table.row_for(key)
+        self._select(i if i is not None else 0, old_number if i is not None else None)
         self.table_reloaded.emit()
 
     def _select(self, i: int, number: int | None = None) -> None:
@@ -577,6 +585,7 @@ class RecordsPage(QWidget):
         """Забыть все несохранённые правки: перечитать таблицу из файла (история отмены очищается)."""
         if self.table is None:
             return
+        key = self.table.row_key(self.i) if 0 <= self.i < len(self.table) else None
         try:
             self.table.discard()
         except Exception:  # файл тем временем пропал или испорчен — правки всё равно забыть
@@ -588,8 +597,8 @@ class RecordsPage(QWidget):
         self._build_form()
         self._fill_list()
         if len(self.table):
-            i = min(max(self.i, 0), len(self.table) - 1)
-            self._select(i, self.number)
+            i = self.table.row_for(key)
+            self._select(i if i is not None else 0, self.number if i is not None else None)
         else:
             self.i, self.selected, self.frames = -1, [], None
             self.draw()
@@ -597,6 +606,7 @@ class RecordsPage(QWidget):
         self._update_counts()
         self.changed.emit()
         self.table_reloaded.emit()
+        self._apply_pending_table()
 
     def save(self) -> bool:
         """Записать правки в таблицу (только изменённые ячейки и добавленные колонки); перед первой записью
@@ -605,8 +615,10 @@ class RecordsPage(QWidget):
             self.message.emit("Нет несохранённых правок")
             return True
         path = self.table.path
+        key = self.table.row_key(self.i) if 0 <= self.i < len(self.table) else None
         backup_dir = None if path in self.backed_up else project_path(self.settings.OUTPUT_DIR) / BACKUP_FOLDER
         try:
+            self._remember_legacy_ranges()
             backup = self.table.save(backup_dir)
         except TableSaveError as error:
             QMessageBox.warning(self, "Таблица не сохранена", str(error))
@@ -618,18 +630,47 @@ class RecordsPage(QWidget):
         if backup is not None:
             self.backed_up.add(path)
         self.undo_manager.forget(self.table)  # сохранено — отменять прежние шаги нельзя
-        rows = len(self.table)
         self._build_form()  # в таблице могли появиться новые колонки
         self._fill_list()
-        if self.i >= rows:
-            self._select(rows - 1)
+        if len(self.table):
+            i = self.table.row_for(key)
+            self._select(i if i is not None else 0, self.number if i is not None else None)
         else:
-            self._selection_changed()
+            self.i, self.selected, self.frames = -1, [], None
+            self.frames_error = "в таблице нет записей"
+            self.draw()
+            self._fill_form()
         self._update_counts()
         self.changed.emit()
         self.table_reloaded.emit()
         self.message.emit(f"Сохранено в {path.name}" + (f"; копия прежней таблицы — {backup}" if backup else ""))
+        self._apply_pending_table()
         return True
+
+    def _original_range(self, row: int) -> tuple[int | None, int | None]:
+        """Диапазон записи до несохранённых правок таблицы."""
+        return tuple(_integer(self.table.original(row, header)) if (header := self.table.column(key)) else None
+                     for key in ("start_frame", "fin_frame"))
+
+    def _remember_legacy_ranges(self) -> None:
+        """До сохранения правки диапазона запомнить старую привязку файлов без метаданных."""
+        columns = {self.table.column(key) for key in ("start_frame", "fin_frame")}
+        rows = {row for row, column in self.table.changes if column in columns}
+        roots = (self.settings.OUTPUT_DIR, getattr(self.settings, "MATLAB_RESULTS_DIR", None))
+        for row in rows:
+            record = self.table.record(row)
+            if record is None:
+                continue
+            for root in filter(None, roots):
+                path = record.st1_dir(Path(root)) / "particles.mat"
+                if path.is_file():
+                    self.legacy_ranges.setdefault((path, path.stat().st_mtime_ns), self._original_range(row))
+
+    def _apply_pending_table(self) -> None:
+        """Перейти на отложенный TABLE_FILE после сохранения или отмены правок старой таблицы."""
+        (settings, _) = self.params.working()
+        if self.table is not None and project_path(settings.TABLE_FILE) != self.table.path:
+            self.apply_parameters()
 
     # ------------------------------------------------------------------ записи и поля
 
@@ -830,10 +871,13 @@ class RecordsPage(QWidget):
 
     def _table_step(self, text: str) -> None:
         """Новая правка таблицы — в общую историю отмены приложения."""
+        self.params._break_merge()
         self.undo_manager.record(self.table, text, self._undo_table, self._redo_table)
 
     def _params_step(self, name: str) -> None:
         """Новая правка настроек — в общую историю отмены приложения."""
+        if self.table is not None:
+            self.table.break_merge()
         self.undo_manager.record(self.params, name, self.params.undo, self.params.redo)
 
     def _undo_table(self) -> bool:
@@ -938,7 +982,7 @@ class RecordsPage(QWidget):
         elif header.lower() in self._setting_columns():  # заполнили surface_row / fps / ... — расчёт оживает
             self.rim_timer.start()  # пересчёт после паузы (как после правки rim)
         elif header in (t.column("start_frame"), t.column("fin_frame")):
-            self._update_scale()
+            self.draw()
             self._prefetch()
         elif header in (t.column("cx"), t.column("cy")) and self.frames is not None:
             record = t.record(self.i)
@@ -994,6 +1038,14 @@ class RecordsPage(QWidget):
     def _bag_mode(self, on: bool) -> None:
         """Режим «размер бэга»: четыре щелчка по кадру; выключение до четвёртой точки — отмена разметки."""
         if on:
+            try:
+                scale = record_setting(self.table.record(self.i), self.settings, "SCALE_MM_PER_PX")
+                if not math.isfinite(scale) or scale <= 0:
+                    raise ValueError("масштаб должен быть положительным числом")
+            except (AttributeError, ValueError, TypeError) as error:
+                self.bag_button.setChecked(False)
+                self.message.emit(f"Размер бэга не измерить: {error}")
+                return
             self._end_pick()
             self.center_button.setChecked(False)
             self.bag_points = []
@@ -1007,6 +1059,14 @@ class RecordsPage(QWidget):
     def _bag_click(self, x: float, y: float) -> None:
         """Очередная точка разметки бэга: вторая — на вертикали первой, четвёртая — на горизонтали третьей.
         После четвёртой — высота и длина в мм и номер кадра в таблицу (недостающие колонки добавляются)."""
+        try:
+            scale = record_setting(self.table.record(self.i), self.settings, "SCALE_MM_PER_PX")
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError("масштаб должен быть положительным числом")
+        except (AttributeError, ValueError, TypeError) as error:
+            self.bag_button.setChecked(False)
+            self.message.emit(f"Размер бэга не измерить: {error}")
+            return
         points = self.bag_points
         if len(points) == 1:
             x = points[0][0]
@@ -1016,7 +1076,6 @@ class RecordsPage(QWidget):
         n = len(points)
         guide = ("vertical", points[0][0]) if n == 1 else ("horizontal", y) if n == 3 else None
         self.view.set_bag(points, guide)
-        scale = record_setting(self.table.record(self.i), self.settings, "SCALE_MM_PER_PX")
         if n < 4:
             done = f"высота {abs(points[1][1] - points[0][1]) * scale:.2f} мм; " if n >= 2 else ""
             self.message.emit(f"Размер бэга, точка {n + 1} из 4: {done}{BAG_STEPS[n]} (Esc — отмена)")
@@ -1123,6 +1182,7 @@ class RecordsPage(QWidget):
         self._end_pick()
         self.i = i
         self.frames, self.frames_error, self.matlab = None, "", None
+        self.matlab_file = None
         self.saved, self.saved_key = None, None
         self.bag_button.setChecked(False)
         self.bag_points = []
@@ -1148,10 +1208,15 @@ class RecordsPage(QWidget):
     def _load_matlab(self, record: Record) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
         """Капли MATLAB записи по кадрам (если задан MATLAB_RESULTS_DIR и там есть particles.mat)."""
         folder = getattr(self.settings, "MATLAB_RESULTS_DIR", None)
-        if not folder or not (record.st1_dir(Path(folder)) / "particles.mat").exists():
+        if not folder:
             return None
+        path = record.st1_dir(Path(folder)) / "particles.mat"
         try:
-            centers, radii, _, _ = files.load_particles(record.st1_dir(Path(folder)))
+            stamp = path.stat().st_mtime_ns
+            centers, radii, _, _ = files.load_particles(path.parent)
+            self.matlab_file = path, stamp
+        except FileNotFoundError:
+            return None
         except Exception:
             log.exception("Не удалось прочитать капли MATLAB")
             return None
@@ -1164,9 +1229,20 @@ class RecordsPage(QWidget):
             return None
         centers, radii = self.matlab
         k = number - record.start_frame
-        if len(centers) != record.fin_frame - record.start_frame + 1 or not 0 <= k < len(centers):
+        if not 0 <= k < len(centers) or self._alignment(self.matlab_file, record, len(centers)) is None:
             return None
         return centers[k], radii[k]
+
+    def _alignment(self, key: tuple[Path, int], record: Record, count: int) -> bool | None:
+        """True — диапазон подтверждён, False — старый файл без метаданных, None — диапазон не совпал."""
+        if not record.has_frames or count != record.fin_frame - record.start_frame + 1:
+            return None
+        bounds = record.start_frame, record.fin_frame
+        saved = files.particle_frames(key[0])
+        if saved is None:
+            return False if self.legacy_ranges.setdefault(key, self._original_range(self.i)) == bounds else None
+        names = tuple(p.name for p in self.frames.paths[bounds[0] - 1:bounds[1]])
+        return True if saved == (*bounds, names) else None
 
     def _configure_computer(self) -> None:
         """Передать расчёту параметры текущей записи (при смене rim или порогов посчитанное забывается).
@@ -1222,6 +1298,7 @@ class RecordsPage(QWidget):
         view, text, error = self.view_name, "", False
         try:
             frame = self._frame(self.number)
+            compute_key = (self.number, view in PIV_VIEWS)
             result = None
             if view in COMPUTED_VIEWS and not self._computes(view):  # из результатов st1
                 result, text = self._saved_at(self.number)
@@ -1229,8 +1306,8 @@ class RecordsPage(QWidget):
             elif view in COMPUTED_VIEWS:
                 if not self.can_compute:
                     text, error = self.compute_error or "Для этого вида нужен rim (поле справа)", True
-                elif self.number in self.computer.errors:
-                    text, error = f"Ошибка расчёта: {self.computer.errors[self.number]}", True
+                elif compute_key in self.computer.errors and not self.computer.ready(*compute_key):
+                    text, error = f"Ошибка расчёта: {self.computer.errors[compute_key]}", True
                 else:
                     result = self.computer.result(self.number, view in PIV_VIEWS)
                     if result is None:
@@ -1241,11 +1318,15 @@ class RecordsPage(QWidget):
             if view == "frame" and (self.compute_error or speed_error):
                 text = " — ".join(part for part in (self.compute_error, speed_error) if part)
                 error = True  # причина видна сразу на виде 1, не дожидаясь видов 2–5
+            matlab = self._matlab_at(self.number) if view == "droplets" else None
             caption = self.view.show(
-                view if result is not None else "frame", frame, result, matlab=self._matlab_at(self.number),
+                view if result is not None else "frame", frame, result, matlab=matlab,
                 arrow_scale=self.thresholds.PIV_PLOT_ARROW_SCALE, speed_max=self.thresholds.PIV_PLOT_SPEED_MAX,
                 mm_per_px=mm_per_px, fps=fps, show_erased=self.show_bag)
+            if matlab is not None and self._alignment(self.matlab_file, record, len(self.matlab[0])) is False:
+                caption += " · у MATLAB диапазон файла не подтверждён"
             if result is not None and not self._computes(view):
+                caption = f"{caption} · {text}" if text else caption
                 text = f"из результатов st1 ({datetime.fromtimestamp(self.saved.modified):%d.%m.%Y %H:%M}): {caption}"
             text = text or caption
         except Exception as e:  # ошибка расчёта или чтения кадра — показать, окно не закрывать
@@ -1294,7 +1375,7 @@ class RecordsPage(QWidget):
         if not self.can_compute or not self._computes(self.view_name):
             return
         n, record, with_piv = self.number, self.table.record(self.i), self.view_name in PIV_VIEWS
-        if not self.computer.ready(n, with_piv) and n not in self.computer.errors:
+        if not self.computer.ready(n, with_piv) and (n, with_piv) not in self.computer.errors:
             self.computer.cancel_waiting()
             self.computer.focus([n], with_piv)
             self.wanted, self.rest_pending = [n], True
@@ -1310,7 +1391,8 @@ class RecordsPage(QWidget):
         """Таймер: забрать посчитанные в фоне кадры; дождались текущего — нарисовать."""
         if not self.computer.collect(self.number):
             return
-        ready = self.computer.ready(self.number, self.view_name in PIV_VIEWS) or self.number in self.computer.errors
+        key = self.number, self.view_name in PIV_VIEWS
+        ready = self.computer.ready(*key) or key in self.computer.errors
         if ready and self.rest_pending:
             self._prefetch()  # текущий готов — теперь кадры впрок
         if self.waiting and ready:
@@ -1325,6 +1407,9 @@ class RecordsPage(QWidget):
             return
         number = min(max(int(number), 1), self.count)
         if number != self.number:
+            if self.bag_button.isChecked():
+                self.bag_button.setChecked(False)
+                self.message.emit("Разметка бэга отменена при переходе на другой кадр")
             self.number = number
             self.draw()
             self._prefetch()
@@ -1354,9 +1439,11 @@ class RecordsPage(QWidget):
         path = record.st1_dir(Path(self.settings.OUTPUT_DIR)) / "particles.mat"
         if not path.exists():
             return None, "У записи нет результатов st1 — запустите st1 (вкладка «Запуск») или выберите «считать»"
-        key = (path, path.stat().st_mtime)
-        if key != self.saved_key:
-            self.saved_key, self.saved, self.saved_error = key, None, ""
+        key = (path, path.stat().st_mtime_ns)
+        piv_path = path.with_name("PIV_output_filtered_arr.mat")
+        cache_key = (*key, piv_path.stat().st_mtime_ns if piv_path.is_file() else None)
+        if cache_key != self.saved_key:
+            self.saved_key, self.saved, self.saved_error = cache_key, None, ""
             try:
                 self.saved = SavedResults(path.parent)
             except Exception as error:  # файл испорчен или не того вида — сказать, окно не закрывать
@@ -1364,13 +1451,14 @@ class RecordsPage(QWidget):
                 self.saved_error = f"Не удалось прочитать результаты st1: {error}"
         if self.saved is None:
             return None, self.saved_error
-        if not record.has_frames or len(self.saved) != record.fin_frame - record.start_frame + 1:
+        verified = self._alignment(key, record, len(self.saved))
+        if verified is None:
             return None, (f"Результаты st1 посчитаны для другого диапазона кадров (в них {len(self.saved)} кадров) — "
                           "запустите st1 заново или выберите «считать»")
         k = number - record.start_frame + 1
         if not 1 <= k <= len(self.saved):
             return None, "Кадр вне диапазона записи — в результатах st1 его нет"
-        return self.saved.result(k, record.start_frame), ""
+        return self.saved.result(k, record.start_frame), "" if verified else "диапазон файла не подтверждён"
 
     def set_view(self, view: str) -> None:
         """Вид кадра: frame, clean, droplets, piv, piv_matlab (клавиши 1–5)."""

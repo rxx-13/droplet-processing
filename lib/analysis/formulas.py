@@ -59,9 +59,12 @@ def evaluate(expression: str, variables: dict[str, np.ndarray | float]) -> np.nd
     missing = [name for name in names_in(expression) if name not in variables]
     if missing:
         raise ValueError(f"неизвестные имена: {', '.join(missing)}")
-    with np.errstate(all="ignore"):
-        value = eval(compile(tree, "<формула>", "eval"), {"__builtins__": {}}, {**FUNCTIONS, **variables})
-    return np.asarray(value, dtype=np.float64)
+    try:
+        with np.errstate(all="ignore"):
+            value = eval(compile(tree, "<формула>", "eval"), {"__builtins__": {}}, {**FUNCTIONS, **variables})
+        return np.asarray(value, dtype=np.float64)
+    except (ArithmeticError, TypeError, ValueError) as error:
+        raise ValueError(f"не удалось вычислить формулу: {error}") from error
 
 
 def parameters_of(expression: str, argument: str = "x") -> list[str]:
@@ -85,10 +88,13 @@ class FitResult:
 def fit(expression: str, x: np.ndarray, y: np.ndarray, initial: dict[str, float]) -> FitResult:
     """Подогнать параметры кривой y = f(x) (expression) к точкам (x, y); initial — начальные значения
     (не заданные — 1). Точки с NaN не учитываются."""
-    names = parameters_of(expression)
     x, y = np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
     ok = np.isfinite(x) & np.isfinite(y)
     x, y = x[ok], y[ok]
+    try:
+        names = parameters_of(expression)
+    except ValueError as error:
+        return FitResult({}, {}, np.nan, len(x), False, str(error))
     start = [float(initial.get(name, 1.0)) for name in names]
     if not names:
         return FitResult({}, {}, np.nan, len(x), False, "в формуле нет параметров — подгонять нечего")
@@ -100,12 +106,17 @@ def fit(expression: str, x: np.ndarray, y: np.ndarray, initial: dict[str, float]
         return np.broadcast_to(evaluate(expression, {"x": xs, **dict(zip(names, values))}), xs.shape)
 
     try:
+        if not np.isfinite(model(x, *start)).all():
+            raise ValueError("при начальных параметрах формула не определена на всех точках")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             values, covariance = curve_fit(model, x, y, p0=start, maxfev=20000)
+        prediction = model(x, *values)
+        if not (np.isfinite(values).all() and np.isfinite(prediction).all()):
+            raise ValueError("получены неконечные параметры или значения кривой")
     except (RuntimeError, ValueError, TypeError) as error:
         return FitResult(dict(zip(names, start)), {}, np.nan, len(x), False, f"подгонка не сошлась: {error}")
-    residual = y - model(x, *values)
+    residual = y - prediction
     total = np.sum((y - y.mean()) ** 2)
     r2 = float(1 - np.sum(residual**2) / total) if total > 0 else np.nan
     errors = np.sqrt(np.abs(np.diag(covariance))) if np.all(np.isfinite(covariance)) else np.full(len(names), np.nan)
@@ -132,9 +143,9 @@ def computed_columns(table: DataTable, text: str) -> tuple[DataTable, list[str]]
             continue
         try:
             value = evaluate(expression, {n: c for n, c in columns.items() if c.dtype != object})
+            columns[name] = np.broadcast_to(value, (len(table),)).astype(np.float64)
         except ValueError as error:
             errors.append(f"строка {number}: {error}")
             continue
-        columns[name] = np.broadcast_to(value, (len(table),)).astype(np.float64)
         labels[name] = comment.strip()
     return DataTable(columns, labels), errors

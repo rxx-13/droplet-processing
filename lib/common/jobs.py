@@ -20,12 +20,14 @@ import multiprocessing
 import queue as queue_module
 import traceback
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from .files import Frames, save_particle_frames
 from .records import Record, record_setting
+from ..st4.areas import area_grid_mm
 
 ROOT = Path(__file__).resolve().parents[2]
 STAGE_SCRIPTS = {"st1": "st1_droplets_separation", "st2": "st2_ptv", "st4": "st4_droplets_in_area"}  # main/*.py
@@ -42,13 +44,15 @@ class Job:
     stages: tuple[str, ...]
     settings_file: str
     thresholds_file: str
+    settings_source: bytes | None = None
+    thresholds_source: bytes | None = None
 
 
-def load_module(path: Path, name: str) -> ModuleType:
-    """Модуль из файла .py (настройки, пороги, скрипт стадии)."""
+def load_module(path: Path, name: str, source: bytes | None = None) -> ModuleType:
+    """Модуль .py из файла или из текста, зафиксированного при постановке в очередь."""
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    exec(compile(path.read_bytes() if source is None else source, str(path), "exec"), module.__dict__)
     return module
 
 
@@ -71,27 +75,28 @@ def run_job(job: Job, messages: Any) -> None:
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.addHandler(log)
+    settings = thresholds = None
     for stage in job.stages:
         log.stage = stage
         messages.put((job.id, "start", stage, ""))
         try:
-            settings = load_module(Path(job.settings_file), "job_settings")
-            thresholds = load_module(Path(job.thresholds_file), "job_thresholds")
-            if stage == "st4" and (hasattr(settings, "AREA_LOW_EDGES_MM") or hasattr(settings, "AREA_HEIGHTS_MM")):
-                offsets = getattr(settings, "AREA_LOW_EDGES_MM", ())
-                heights = getattr(settings, "AREA_HEIGHTS_MM", ())
-                if not offsets or not heights:
-                    raise ValueError("задайте AREA_LOW_EDGES_MM и AREA_HEIGHTS_MM")
+            if settings is None:
+                settings = load_module(Path(job.settings_file), "job_settings", job.settings_source)
+                thresholds = load_module(Path(job.thresholds_file), "job_thresholds", job.thresholds_source)
+            grid = area_grid_mm(settings) if stage == "st4" else None
+            if grid is not None:
+                offsets, heights = grid
                 scale = record_setting(job.record, settings, "SCALE_MM_PER_PX")
                 if job.record.cy is None or not math.isfinite(scale) or scale <= 0:
                     raise ValueError("для областей st4 нужны c_y и положительный масштаб")
-                if any(not math.isfinite(value) for value in offsets) or any(
-                        not math.isfinite(value) or value <= 0 for value in heights):
-                    raise ValueError("границы st4 должны быть конечными, а высоты — положительными")
                 settings.AREA_LOW_EDGES = [job.record.cy - offset / scale for offset in offsets]
                 settings.AREA_HEIGHTS = [height / scale for height in heights]
             script = load_module(ROOT / "main" / f"{STAGE_SCRIPTS[stage]}.py", STAGE_SCRIPTS[stage])
             script.process_record(job.record, settings, thresholds)
+            if stage == "st1":
+                particles = job.record.st1_dir(Path(settings.OUTPUT_DIR)) / "particles.mat"
+                frames = Frames(job.record.images_dir(Path(settings.IMAGES_DIR)))
+                save_particle_frames(particles, job.record.start_frame, job.record.fin_frame, frames)
         except Exception as error:  # ошибка записи — в сообщение, цепочка этой записи останавливается
             for line in traceback.format_exc().splitlines():
                 messages.put((job.id, "log", stage, line))
@@ -118,7 +123,10 @@ class JobRunner:
 
     def submit(self, jobs: list[Job]) -> None:
         """Поставить задания в очередь (запустятся при следующем poll)."""
-        for job in jobs:
+        sources = {path: Path(path).read_bytes() for path in
+                   {path for job in jobs for path in (job.settings_file, job.thresholds_file)}}
+        for job in (replace(j, settings_source=sources[j.settings_file], thresholds_source=sources[j.thresholds_file])
+                    for j in jobs):
             self.jobs[job.id] = job
             self.waiting.append(job)
 
@@ -159,13 +167,17 @@ class JobRunner:
         """Остановить всё: ожидающие задания убрать, идущие процессы завершить. Возвращает сообщения
         об остановке (и всё, что успело прийти до неё)."""
         found = self._drain()
+        for job_id, kind, stage, _ in found:
+            if kind == "error" or (kind == "done" and stage == self.jobs[job_id].stages[-1]):
+                self.ended.add(job_id)
         found += [(job.id, "stopped", "", "не запускалось") for job in self.waiting]
         self.waiting.clear()
         for process in self.running.values():
             process.terminate()
         for job_id, process in self.running.items():
             process.join(timeout=10)
-            found.append((job_id, "stopped", "", "остановлено"))
+            if job_id not in self.ended:
+                found.append((job_id, "stopped", "", "остановлено"))
             self.ended.add(job_id)
         self.running.clear()
         self.messages = self.context.Queue()  # прерванный процесс мог испортить очередь — дальше новая

@@ -52,7 +52,7 @@ class FrameComputer:
     """
 
     def __init__(self, workers: int | None = None) -> None:
-        self.workers = max(2, (os.cpu_count() or 2) - 1) if workers is None else workers
+        self.workers = max(1, (os.cpu_count() or 2) - 1) if workers is None else workers
         self.urgent: ProcessPoolExecutor | None = None  # текущий кадр
         self.executor: ProcessPoolExecutor | None = None  # кадры впрок
         if self.workers > 0:
@@ -60,14 +60,16 @@ class FrameComputer:
         self.params: dict[str, Any] | None = None  # всё для FrameJob, кроме номера кадра и пары
         self.count = 0  # файлов в записи
         self.results: dict[int, FrameResult] = {}
-        self.errors: dict[int, str] = {}
+        self.errors: dict[tuple[int, bool], str] = {}
         self.futures: dict[tuple[int, bool], Future] = {}  # (кадр, с PIV) -> расчёт в процессе
         self.urgent_keys: set[tuple[int, bool]] = set()  # что отправлено в процесс текущего кадра
 
     def _start_pools(self) -> None:
         """Процессы: один для текущего кадра, остальные (не меньше одного) — для кадров впрок."""
         self.urgent = ProcessPoolExecutor(1)
-        self.executor = ProcessPoolExecutor(max(1, self.workers - 1))
+        background = self.workers - 1
+        self.executor = (ProcessPoolExecutor(min(background, 61) if os.name == "nt" else background)
+                         if background else self.urgent)
 
     def configure(self, images_dir: str, count: int, background_number: int, rim_area: float,
                   surface_row: int, erase_regions: Any, thresholds: dict[str, Any]) -> None:
@@ -118,7 +120,7 @@ class FrameComputer:
             pool = self.urgent if urgent else self.executor
             self.futures[key] = pool.submit(compute_frame, self._job(*key))
         except BrokenProcessPool:  # процесс расчёта упал — запустить процессы заново
-            self.cancel()
+            self.shutdown()
             self._start_pools()
             self.futures[key] = (self.urgent if urgent else self.executor).submit(compute_frame, self._job(*key))
         if urgent:
@@ -129,7 +131,7 @@ class FrameComputer:
         Прежний «текущий» кадр, если его ещё не начали считать, отменяется."""
         if self.executor is None or self.params is None:
             return
-        wanted = [(n, with_piv) for n in numbers if not self.ready(n, with_piv) and n not in self.errors]
+        wanted = [(n, with_piv) for n in numbers if not self.ready(n, with_piv) and (n, with_piv) not in self.errors]
         if not wanted:
             return
         first = wanted[0]
@@ -164,7 +166,7 @@ class FrameComputer:
             try:
                 result = future.result()
             except Exception as error:  # ошибка расчёта — показать её вместо кадра
-                self.errors[key[0]] = f"{type(error).__name__}: {error}"
+                self.errors[key] = f"{type(error).__name__}: {error}"
             else:
                 old = self.results.get(key[0])
                 if old is None or old.pair is None:
@@ -189,7 +191,7 @@ class FrameComputer:
     def shutdown(self) -> None:
         """Остановить процессы расчёта (при закрытии окна)."""
         self.cancel()
-        for pool in (self.urgent, self.executor):
+        for pool in {self.urgent, self.executor}:
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
 

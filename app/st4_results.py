@@ -9,13 +9,14 @@ import numpy as np
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import QComboBox, QFormLayout, QWidget
 from scipy.io import loadmat
+from scipy.io.matlab import MatReadError
 
 from lib.analysis.dataset import LABELS, DataTable, Source
 from lib.common import files
 from lib.common.jobs import load_module
 from lib.common.records import Record, record_setting
 from lib.common.table_edit import EditableTable, is_empty
-from lib.st4.areas import Area, area_file_name, px_per_frame_to_m_per_s, px_to_mm, tracks_in_area
+from lib.st4.areas import Area, area_file_name, area_grid_mm, px_per_frame_to_m_per_s, px_to_mm, tracks_in_area
 
 ST2_FILE = "ptv_unfiltered.mat"
 
@@ -138,10 +139,28 @@ def saved_empty_area(folder: Path, filename: str) -> bool:
 
 def configured_areas(settings: ModuleType) -> set[AreaChoice]:
     """Сетка областей из настроек в мм, если эксперимент использует этот формат."""
-    edges = getattr(settings, "AREA_LOW_EDGES_MM", ())
-    heights = getattr(settings, "AREA_HEIGHTS_MM", ())
+    grid = area_grid_mm(settings)
+    if grid is None:
+        return set()
+    edges, heights = grid
     return {AreaChoice(float(f"{low:.7e}"), float(f"{height:.7e}"))
-            for low in edges for height in heights if np.isfinite(low) and np.isfinite(height) and height > 0}
+            for low in edges for height in heights}
+
+
+def legacy_areas(settings: ModuleType, record: Record) -> set[AreaChoice]:
+    """Перевести старую сетку в пикселях в области, доступные из st2 до запуска st4."""
+    if record.cy is None:
+        return set()
+    try:
+        scale = record_setting(record, settings, "SCALE_MM_PER_PX")
+    except (AttributeError, ValueError, TypeError):
+        return set()
+    if not np.isfinite(scale) or scale <= 0:
+        return set()
+    return {AreaChoice(float(f"{(record.cy - edge) * scale:.7e}"), float(f"{height * scale:.7e}"))
+            for edge in getattr(settings, "AREA_LOW_EDGES", ())
+            for height in getattr(settings, "AREA_HEIGHTS", ())
+            if np.isfinite(edge) and np.isfinite(height) and height > 0}
 
 
 @dataclass
@@ -178,6 +197,59 @@ def measure_area(record: Record, settings: ModuleType, choice: AreaChoice, path:
 
 
 @dataclass
+class AreaResult:
+    """Данные области, источник и сообщение о переходе на st2 после ошибки чтения st4."""
+
+    data: np.ndarray | None
+    origin: str
+    measurement: AreaMeasurement | None = None
+    warning: str = ""
+    stat: np.ndarray | None = None
+
+
+def has_current_st4(folder: Path, st2_path: Path | None) -> bool:
+    """Есть ли сводка st4, записанная после доступных траекторий st2."""
+    try:
+        modified = (folder / "_all_stat.dat").stat().st_mtime_ns
+    except OSError:
+        return False
+    try:
+        return st2_path is None or modified >= st2_path.stat().st_mtime_ns
+    except FileNotFoundError:
+        return True
+
+
+def load_area(record: Record, settings: ModuleType, choice: AreaChoice, folder: Path,
+              st2_path: Path | None, summary: dict[AreaChoice, np.ndarray],
+              known: set[AreaChoice], details: bool = True) -> AreaResult | None:
+    """Предпочитать готовый st4, если он читается и исходные траектории st2 не обновились."""
+    from_st4 = has_current_st4(folder, st2_path)
+    stat = summary.get(choice)
+    same_name = {area for area in known | summary.keys() if area.filename == choice.filename}
+    warning = ""
+    if from_st4 and stat is not None:
+        if not details:
+            return AreaResult(None, "st4", stat=stat[2:])
+        try:
+            if len(same_name) > 1 and not (folder / f"{choice.filename}.mat").is_file():
+                raise ValueError("имя DAT совпадает у нескольких областей")
+            data = read_tracks(folder, choice)
+            if len(data) != stat[2]:
+                raise ValueError(f"число траекторий в области ({len(data)}) отличается от сводки ({stat[2]:g})")
+            return AreaResult(data, "st4")
+        except (OSError, TypeError, ValueError, KeyError, IndexError, MatReadError) as error:
+            if st2_path is None:
+                raise
+            warning = str(error)
+    if from_st4 and stat is None and same_name == {choice} and saved_empty_area(folder, choice.filename):
+        return AreaResult(np.empty((0, 5)), "st4")
+    if st2_path is None:
+        return None
+    measurement = measure_area(record, settings, choice, st2_path)
+    return AreaResult(measurement.data, "st2", measurement, warning)
+
+
+@dataclass
 class ExperimentAreas:
     """Таблица и настройки эксперимента, сводки st4 и доступные траектории st2."""
 
@@ -185,11 +257,17 @@ class ExperimentAreas:
     settings: ModuleType
     table: EditableTable
     records: list[tuple[int, Record, Path | None, dict[AreaChoice, np.ndarray]]]
+    configured: set[AreaChoice]
 
     @classmethod
     def read(cls, source: Source, settings_path: Path, problems: list[str]) -> "ExperimentAreas":
         """Собрать список записей с результатами, пока не загружая траектории."""
         settings = load_module(settings_path, f"analysis_settings_{source.experiment}")
+        try:
+            configured = configured_areas(settings)
+        except ValueError as error:
+            problems.append(f"{source.label}: {error}")
+            configured = set()
         table = EditableTable(source.table_file)
         records = []
         for row in range(len(table)):
@@ -206,56 +284,60 @@ class ExperimentAreas:
             has_tracks = st2_path.is_file()
             if summary or has_tracks:
                 records.append((row, record, st2_path if has_tracks else None, summary))
-        return cls(source, settings, table, records)
+        return cls(source, settings, table, records, configured)
 
     def choices(self) -> set[AreaChoice]:
         """Сетка из настроек в мм или пары из сохранённых сводок для старого формата."""
-        return configured_areas(self.settings) or {choice for _, _, _, summary in self.records for choice in summary}
+        if self.configured:
+            return self.configured
+        return {choice for _, record, path, summary in self.records
+                for choice in (summary or (legacy_areas(self.settings, record) if path else ()))}
 
     def load(self, choice: AreaChoice, level: str, problems: list[str],
              progress: Callable[[], None] | None = None) -> DataTable:
         """Загрузить готовый st4 для выбранной области или взять её из st2 при отсутствии результата."""
         blocks = []
         numeric = [h for h in self.table.headers if self.table.is_numeric(h)]
-        filename = choice.filename
-        matches = {area for area in configured_areas(self.settings) if area.filename == filename}
+        known = self.choices()
+        used = set(LABELS) | {"area_source"}
+        metadata = {}
+        for header in numeric:
+            column = header
+            while column in used:
+                column = f"table_{column}"
+            used.add(column)
+            metadata[header] = column
         for row, record, st2_path, summary in self.records:
             if progress is not None:
                 progress()
-            stat = summary.get(choice)
-            if st2_path is None and stat is None:
-                continue
             folder = record.st4_dir(self.source.results_dir)
             try:
-                if stat is not None:
-                    if level == "tracks":
-                        tracks = read_tracks(folder, choice)
-                else:
-                    if (matches == {choice} and all(area.filename != filename for area in summary)
-                            and saved_empty_area(folder, filename)):
-                        continue
-                    tracks = measure_area(record, self.settings, choice, st2_path).data
-                    if not len(tracks):
-                        continue
-                    if level != "tracks":
-                        stat = np.r_[choice.height, choice.low, len(tracks), tracks[:, 2:].mean(axis=0)]
+                result = load_area(record, self.settings, choice, folder, st2_path, summary, known, level == "tracks")
             except Exception as error:  # недоступная калибровка или неполные результаты записи
                 problems.append(f"{self.source.label}/{record.name}: {error}")
+                continue
+            if result is None:
+                continue
+            if result.warning:
+                problems.append(f"{self.source.label}/{record.name}: {result.warning}; пересчитано из st2")
+            tracks = result.data
+            if tracks is not None and not len(tracks):
                 continue
             if level == "tracks":
                 values = dict(zip(("x", "y", "vx", "vy", "r"), tracks.T, strict=True))
             else:
-                values = dict(zip(("tracks", "vx", "vy", "r"), stat[None, 2:].T, strict=True))
+                aggregate = result.stat if result.stat is not None else np.r_[len(tracks), tracks[:, 2:].mean(axis=0)]
+                values = dict(zip(("tracks", "vx", "vy", "r"), aggregate.reshape(-1, 1), strict=True))
             n = len(values["r"])
             columns = {"experiment": np.full(n, self.source.experiment, dtype=object),
                        "source": np.full(n, self.source.origin, dtype=object),
+                       "area_source": np.full(n, result.origin, dtype=object),
                        "record": np.full(n, record.name, dtype=object), **values,
                        "v": np.hypot(values["vx"], values["vy"]),
                        "area_height": np.full(n, choice.height), "area_low_edge": np.full(n, choice.low)}
             labels = {}
-            for header in numeric:
+            for header, column in metadata.items():
                 value = self.table.value(row, header)
-                column = f"table_{header}" if header in LABELS else header
                 columns[column] = np.full(n, np.nan if is_empty(value) else float(value))
                 labels[column] = self.table.descriptions.get(header, "")
             blocks.append(DataTable(columns, labels))

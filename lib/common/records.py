@@ -122,11 +122,11 @@ def _text(value: Any) -> str:
 
 
 def _number(value: Any) -> float | None:
-    """Значение ячейки как число; пустая ячейка, текст или NaN — None."""
-    if value is None or isinstance(value, str):
+    """Значение ячейки как конечное число; текст, даты и пустые ячейки — None."""
+    if not isinstance(value, (int, float)):
         return None
     f = float(value)
-    return None if math.isnan(f) else f
+    return f if math.isfinite(f) else None
 
 
 def _integer(value: Any) -> int | None:

@@ -136,8 +136,13 @@ class TableGrid(QTableWidget):
         indexes = [index for index in self.selectionModel().selectedIndexes()
                    if not self.isColumnHidden(index.column())]
         if indexes:
-            bottom = max(index.row() for index in indexes)
-            right = max(index.column() for index in indexes)
+            rows = {index.row() for index in indexes}
+            columns = {index.column() for index in indexes}
+            bottom, right = max(rows), max(columns)
+            visible = {c for c in range(min(columns), right + 1) if not self.isColumnHidden(c)}
+            if len(indexes) != len(rows) * len(columns) or bottom - min(rows) + 1 != len(rows) or columns != visible:
+                handle.hide()
+                return
         else:
             current = self.currentIndex()
             if not current.isValid() or self.isColumnHidden(current.column()):
@@ -565,28 +570,34 @@ class TableEditor(QDialog):
         if changed:
             self.page.message.emit(f"Очищено ячеек: {changed}")
 
+    def _selected_cells(self) -> list[tuple[int, int]]:
+        """Координаты выделенных видимых ячеек по строкам и столбцам."""
+        return sorted((index.row(), index.column()) for index in self.grid.selectionModel().selectedIndexes()
+                      if not self.grid.isColumnHidden(index.column()))
+
     def fill_down(self) -> None:
         """Ctrl+D: значения верхней строки выделения (если во всём выделении заполнена одна ячейка — оно)
         на строки ниже; выделена одна ячейка или строка — до конца таблицы."""
         table = self.page.table
-        bounds = self.grid.selected_bounds()
-        if table is None or bounds is None:
+        selected = self._selected_cells()
+        if table is None or not selected:
             self.page.message.emit("Сначала выделите ячейку или строки")
             return
-        top, bottom, left, right = bounds
-        last = len(table) - 1 if top == bottom else bottom
-        columns = [c for c in range(left, right + 1) if not self.grid.isColumnHidden(c)]  # скрытые не трогаем
-        sources = [(i, c) for i in range(top, bottom + 1) for c in columns
-                   if not is_empty(table.value(i, self.headers[c]))]
+        top, bottom = selected[0][0], selected[-1][0]
+        targets = ([(i, c) for i in range(top, len(table)) for _, c in selected]
+                   if top == bottom else selected)
+        sources = [(i, c) for i, c in selected if not is_empty(table.value(i, self.headers[c]))]
         if len(sources) == 1:  # во всём выделении одно значение — оно на всё выделение
             row, column = sources[0]
             value = table.value(row, self.headers[column])
-            cells = [(i, self.headers[c], value) for i in range(top, last + 1) for c in columns
+            cells = [(i, self.headers[c], value) for i, c in targets
                      if (i, c) != (row, column)]
         else:  # иначе каждая колонка — значениями верхней строки выделения
-            cells = [(i, self.headers[c], table.value(top, self.headers[c]))
-                     for c in columns for i in range(top + 1, last + 1)
-                     if not is_empty(table.value(top, self.headers[c]))]
+            first = {}
+            for i, c in selected:
+                first.setdefault(c, i)
+            cells = [(i, self.headers[c], table.value(first[c], self.headers[c])) for i, c in targets
+                     if i > first[c] and not is_empty(table.value(first[c], self.headers[c]))]
         if cells:
             self.page.apply_cells(cells)
         else:
@@ -596,26 +607,25 @@ class TableEditor(QDialog):
         """Ctrl+R: значения левого столбца выделения (если во всём выделении заполнена одна ячейка — оно)
         на столбцы правее; в одном столбце растягивать некуда."""
         table = self.page.table
-        bounds = self.grid.selected_bounds()
-        if table is None or bounds is None:
+        selected = self._selected_cells()
+        if table is None or not selected:
             self.page.message.emit("Сначала выделите ячейки")
             return
-        top, bottom, left, right = bounds
-        columns = [c for c in range(left, right + 1) if not self.grid.isColumnHidden(c)]  # скрытые не трогаем
-        if len(columns) < 2:
+        if len({c for _, c in selected}) < 2:
             self.page.message.emit("Выделите столбцы правее — растягивать вправо некуда")
             return
-        sources = [(i, c) for i in range(top, bottom + 1) for c in columns
-                   if not is_empty(table.value(i, self.headers[c]))]
+        sources = [(i, c) for i, c in selected if not is_empty(table.value(i, self.headers[c]))]
         if len(sources) == 1:  # во всём выделении одно значение — оно на всё выделение
             row, column = sources[0]
             value = table.value(row, self.headers[column])
-            cells = [(i, self.headers[c], value) for i in range(top, bottom + 1) for c in columns
+            cells = [(i, self.headers[c], value) for i, c in selected
                      if (i, c) != (row, column)]
         else:  # иначе каждая строка — значениями левого столбца выделения
-            cells = [(i, self.headers[c], table.value(i, self.headers[columns[0]]))
-                     for i in range(top, bottom + 1) for c in columns[1:]
-                     if not is_empty(table.value(i, self.headers[columns[0]]))]
+            first = {}
+            for i, c in selected:
+                first.setdefault(i, c)
+            cells = [(i, self.headers[c], table.value(i, self.headers[first[i]])) for i, c in selected
+                     if c > first[i] and not is_empty(table.value(i, self.headers[first[i]]))]
         if cells:
             self.page.apply_cells(cells)
         else:

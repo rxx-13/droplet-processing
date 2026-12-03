@@ -607,18 +607,37 @@ class ParamsPanel(QWidget):
 
     def save(self) -> bool:
         """Записать правки в файлы (только изменённые значения). True — записано или нечего записывать."""
+        if not self.can_save():
+            return False
         saved = []
         for kind, f in self.files.items():
             try:
                 names = f.save()
             except (OSError, ValueError) as error:
-                QMessageBox.warning(self, "Настройки не сохранены", f"{f.path.name}: {error}")
+                if saved:
+                    self._reset_history()
+                    self._build()
+                    self.edited.emit()
+                    self.changed.emit()
+                note = f"\nУже записаны: {', '.join(saved)}" if saved else ""
+                QMessageBox.warning(self, "Настройки сохранены не полностью", f"{f.path.name}: {error}{note}")
                 return False
             for name in names:  # модуль в памяти — как файл (без перезапуска)
                 setattr(self.modules[kind], name, f.value(name))
             saved += names
         self._reset_history()
         self._build()
+        self.edited.emit()
         self.changed.emit()
         self.message.emit(f"Настройки сохранены: {', '.join(saved)}" if saved else "Несохранённых настроек нет")
+        return True
+
+    def can_save(self) -> bool:
+        """До первой записи проверить незаписанные значения и внешние изменения всех конфигов."""
+        for f in self.files.values():
+            try:
+                f.pending_source()
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "Настройки не сохранены", f"{f.path.name}: {error}")
+                return False
         return True

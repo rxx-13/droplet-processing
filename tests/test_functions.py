@@ -5,11 +5,13 @@ r"""Проверки отдельных функций на маленьких �
 
 import base64
 import csv
+import io
 import lzma
 import math
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
@@ -28,7 +30,7 @@ from lib.common.records import PROJECT_DIR, project_path, read_records, record_s
 from lib.common.table_edit import EditableTable, TableSaveError
 from lib.st1 import image_ops as ops
 from lib.st1.piv import PivGrid, PivResult, filter_piv, median_ignoring_nan
-from lib.st2.tracking import PolyFit
+from lib.st2.tracking import PolyFit, Tracker
 from lib.st4.areas import px_per_frame_to_m_per_s, px_to_mm, segments_intersect
 
 
@@ -277,6 +279,14 @@ def test_table_edit_does_not_overwrite_rows_changed_in_excel_or_open_file(tmp_pa
 
     table = EditableTable(path)
     table.set(1, "rim", 100)
+    workbook = load_workbook(path)
+    workbook.active.cell(4, table.headers.index("rim") + 1, 200)
+    workbook.save(path)
+    with pytest.raises(TableSaveError, match="Ячейку"):
+        table.save()
+
+    table = EditableTable(path)
+    table.set(1, "rim", 100)
 
     def locked(self, data):
         raise PermissionError(13, "Permission denied")
@@ -285,6 +295,33 @@ def test_table_edit_does_not_overwrite_rows_changed_in_excel_or_open_file(tmp_pa
     with pytest.raises(TableSaveError, match="открыта в Excel"):
         table.save()
     assert table.changes  # правки не потеряны
+
+
+def test_table_preserves_cached_formulas_until_their_inputs_change(tmp_path):
+    path = _table(tmp_path / "cached.xlsx", TABLE_HEADERS + ["fps", "half_fps"],
+                  [[1, "0201", "w", 4, 20, 100, 10, 20, "=D3*1000", "=I3/2"]])
+    # Кэш обычно добавляет Excel после расчёта.
+    archive = io.BytesIO()
+    with ZipFile(path) as original, ZipFile(archive, "w") as cached:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+                sheet = ET.fromstring(data)
+                for address, value in (("I3", "4000"), ("J3", "2000")):
+                    sheet.find(f".//{ns}c[@r='{address}']/{ns}v").text = value
+                data = ET.tostring(sheet, encoding="utf-8")
+            cached.writestr(name, data)
+    path.write_bytes(archive.getvalue())
+    table = EditableTable(path)
+    assert table.value(0, "fps") == 4000 and table.value(0, "half_fps") == 2000
+    table.set(0, "rim", 200)
+    table.save()
+    assert table.value(0, "fps") == 4000 and table.value(0, "half_fps") == 2000
+    table.set(0, "start_frame", 5)
+    table.save()
+    assert table.value(0, "fps") is None and table.value(0, "half_fps") is None
+    assert load_workbook(path).active["I3"].value == "=D3*1000"
 
 
 # ------------------------------------------------------------------ файлы настроек для приложения
@@ -472,6 +509,12 @@ def test_selection_windows_histogram_and_binned_statistics():
     median = binned(table.columns["r"], table.columns["v"], np.array([0.0, 5.0]), "median")
     assert median.y[0] == 9 and (median.low[0], median.high[0]) == (7, 10)
     assert [label for label, part in split(table, "F")] == ["F = 140", "F = 160"]
+    partial_edges = window_edges(np.array([11.0]), width=3.0, low=0.0, high=10.0)
+    assert partial_edges.tolist() == [0, 3, 6, 9, 10]
+    assert histogram(np.array([10.0, 11.0]), partial_edges).count.sum() == 1
+    for width in (float("inf"), 1e-15):
+        with pytest.raises(ValueError):
+            window_edges(np.array([0.0, 1.0]), width=width)
 
 
 def test_split_by_intervals_and_own_edges():
@@ -515,7 +558,7 @@ def test_labplot_project_and_csv_hold_the_same_numbers(tmp_path):
 def test_formulas_columns_and_fit_and_only_arithmetic_is_allowed():
     assert names_in("a*x**b + c") == ["a", "x", "b", "c"] and parameters_of("a*x**b + c") == ["a", "b", "c"]
     assert evaluate("sqrt(vx**2 + vy**2)", {"vx": np.array([3.0]), "vy": np.array([4.0])}).tolist() == [5.0]
-    for bad in ('__import__("os")', "x.real", "open(1)", '"text"', "(lambda: 1)()"):
+    for bad in ('__import__("os")', "x.real", "open(1)", '"text"', "(lambda: 1)()", "sqrt()", "1/0"):
         with pytest.raises(ValueError):
             evaluate(bad, {"x": 1.0})  # формулой ничего, кроме вычислений, не сделать
     table = DataTable({"F": np.array([140.0, 160.0]), "record": np.array(["a", "b"], dtype=object)})
@@ -525,3 +568,16 @@ def test_formulas_columns_and_fit_and_only_arithmetic_is_allowed():
     result = fit("a*x**b + c", x, 2.5 * x**1.7 + 3.0, {"a": 1.0, "b": 1.0, "c": 0.0})
     assert result.ok and np.allclose([result.values[p] for p in "abc"], [2.5, 1.7, 3.0], rtol=1e-4) and result.r2 > 0.999
     assert not fit("a*x", x[:0], x[:0], {}).ok  # нет точек — понятный отказ, а не ошибка
+    assert not fit("a*x+", x, x, {}).ok
+    assert not fit("sqrt(x - a)", x, x, {"a": 20.0}).ok
+
+
+def test_ptv_continues_using_polynomial_when_last_piv_is_missing():
+    tracker = Tracker(20, 2.0, 3, 0.05, 0.995, 0, 16)
+    centers = [np.array([[i, 1.0]]) for i in range(1, 7)]
+    radii = [np.ones(1) for _ in centers]
+    xd, yd = [np.ones(1) for _ in centers], [np.zeros(1) for _ in centers]
+    xd[1][:] = np.nan
+    yd[1][:] = np.nan
+    longest = max(tracker.track(centers, radii, xd, yd), key=len)
+    assert longest[:, 0].tolist() == [5, 3, 2, 1]

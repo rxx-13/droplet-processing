@@ -138,9 +138,11 @@ class Piv:
         # окна, целиком помещающиеся в кадр (границы с 1, как в MATLAB)
         windows: list[tuple[int, int, int, int]] = []  # (xi, yi, первая строка, первый столбец)
         for xi, xc in enumerate(self.grid.x_arr):
-            x_first, x_last = int(round(xc - half)), int(round(xc + half - 1))
+            x_first = int(round(xc - half))
+            x_last = x_first + ws - 1
             for yi, yc in enumerate(self.grid.y_arr):
-                y_first, y_last = int(round(yc - half)), int(round(yc + half - 1))
+                y_first = int(round(yc - half))
+                y_last = y_first + ws - 1
                 if x_first >= 1 and x_last <= img_w and y_first >= 1 and y_last <= img_h:
                     windows.append((xi, yi, y_first - 1, x_first - 1))
                 else:
@@ -211,9 +213,11 @@ class Piv:
 
 def median_ignoring_nan(a: np.ndarray, size: int) -> np.ndarray:
     """Медиана по окну size×size без учёта NaN (mediannan.m); где было NaN — остаётся NaN."""
-    m = (size - 1) // 2
-    padded = np.full((a.shape[0] + 2 * m, a.shape[1] + 2 * m), np.nan)
-    padded[m : m + a.shape[0], m : m + a.shape[1]] = a
+    if size < 1:
+        raise ValueError("размер медианного окна должен быть положительным")
+    before = (size - 1) // 2
+    after = size - 1 - before
+    padded = np.pad(a.astype(np.float64, copy=False), (before, after), constant_values=np.nan)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # окно из одних NaN -> NaN
         med = np.nanmedian(sliding_window_view(padded, (size, size)), axis=(-2, -1))

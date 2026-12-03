@@ -64,17 +64,25 @@ def select(table: DataTable, conditions: list[Condition]) -> DataTable:
 def window_edges(values: np.ndarray, width: float | None = None, count: int | None = None,
                  low: float | None = None, high: float | None = None) -> np.ndarray:
     """Границы окон: от low до high (по умолчанию — минимум и максимум values) шириной width или числом count
-    (по умолчанию DEFAULT_WINDOWS); при заданной ширине последнее окно доходит до high или чуть дальше."""
+    (по умолчанию DEFAULT_WINDOWS); при заданной ширине последнее окно может быть короче."""
     finite = np.asarray(values, dtype=np.float64)
     finite = finite[np.isfinite(finite)]
     lo = low if low is not None else (float(finite.min()) if finite.size else 0.0)
     hi = high if high is not None else (float(finite.max()) if finite.size else 1.0)
+    if not np.isfinite([lo, hi]).all() or (width is not None and (not np.isfinite(width) or width <= 0)):
+        raise ValueError("нужны конечные границы и положительная ширина окна")
     if hi <= lo:
+        if high is not None:
+            raise ValueError("верхняя граница должна быть больше нижней")
         hi = lo + (width or 1.0)
-    if width:
-        n = max(1, int(np.ceil((hi - lo) / width - 1e-9)))
-        return lo + width * np.arange(n + 1)
-    return np.linspace(lo, hi, (count or DEFAULT_WINDOWS) + 1)
+    n = max(1, np.ceil((hi - lo) / width - 1e-9)) if width is not None else (count or DEFAULT_WINDOWS)
+    if not 1 <= n <= 10000:
+        raise ValueError("число окон должно быть от 1 до 10000")
+    edges = lo + width * np.arange(int(n) + 1) if width is not None else np.linspace(lo, hi, n + 1)
+    edges[-1] = hi
+    if not np.all(np.diff(edges) > 0):
+        raise ValueError("окна слишком узкие для заданных границ")
+    return edges
 
 
 @dataclass
@@ -160,11 +168,24 @@ def points(x: np.ndarray, y: np.ndarray, label: str = "") -> Series:
     return Series(label, x[ok], y[ok])
 
 
-def label_value(value: Any) -> str:
-    """Значение для подписи серии: целые числа — без «.0»."""
+def label_value(value: Any, exact: bool = False) -> str:
+    """Подпись числа без «.0» у целых, с различимыми близкими значениями при exact."""
     if isinstance(value, float):
-        return str(int(value)) if value.is_integer() else f"{value:g}"
+        if value.is_integer():
+            return str(int(value))
+        label = f"{value:g}"
+        return repr(float(value)) if exact and float(label) != value else label
     return str(value)
+
+
+def _group_indices(values: np.ndarray, rows: np.ndarray) -> list[tuple[Any, np.ndarray]]:
+    """Разбить строки на группы одинаковых значений, сохраняя порядок внутри каждой группы."""
+    if not len(rows):
+        return []
+    order = rows[np.argsort(values[rows], kind="stable")]
+    ordered = values[order]
+    cuts = np.flatnonzero(ordered[:-1] != ordered[1:]) + 1
+    return [(values[group[0]], group) for group in np.split(order, cuts)]
 
 
 def split(table: DataTable, by: str | None) -> list[tuple[str, DataTable]]:
@@ -172,12 +193,13 @@ def split(table: DataTable, by: str | None) -> list[tuple[str, DataTable]]:
     if not by:
         return [("", table)]
     column = table.columns[by]
-    numeric = table.is_numeric(by)
-    groups = []
-    for value in table.unique(by):
-        mask = column == value if numeric else column.astype(str) == value
-        groups.append((f"{by} = {label_value(value)}", table.take(mask)))
-    return groups
+    if table.is_numeric(by):
+        rows = np.flatnonzero(np.isfinite(column))
+    else:
+        column = column.astype(str)
+        rows = np.arange(len(column))
+    return [(f"{by} = {label_value(value, exact=True)}", table.take(group))
+            for value, group in _group_indices(column, rows)]
 
 
 def split_intervals(table: DataTable, by: str, edges: np.ndarray) -> list[tuple[str, DataTable]]:
@@ -187,13 +209,8 @@ def split_intervals(table: DataTable, by: str, edges: np.ndarray) -> list[tuple[
     column = np.asarray(table.columns[by], dtype=np.float64)
     edges = np.asarray(edges, dtype=np.float64)
     index = _window_index(column, edges)
-    groups = []
-    for k in range(len(edges) - 1):
-        mask = index == k
-        if mask.any():
-            label = f"{by} {label_value(float(edges[k]))}…{label_value(float(edges[k + 1]))}"
-            groups.append((label, table.take(mask)))
-    return groups
+    return [(f"{by} {label_value(float(edges[k]), exact=True)}…{label_value(float(edges[k + 1]), exact=True)}",
+             table.take(group)) for k, group in _group_indices(index, np.flatnonzero(index >= 0))]
 
 
 def parse_edges(text: str) -> np.ndarray:

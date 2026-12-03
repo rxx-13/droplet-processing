@@ -89,7 +89,8 @@ DEFAULT_SPLIT_WINDOWS = 5  # интервалов разделения, если
 def _number(text: str) -> float | None:
     """Число из поля ввода (запятая тоже годится); пусто или не число — None."""
     try:
-        return float(text.strip().replace(",", "."))
+        value = float(text.strip().replace(",", "."))
+        return value if math.isfinite(value) else None
     except ValueError:
         return None
 
@@ -227,7 +228,7 @@ class ConditionRow(QWidget):
             unique = self.table.unique(name)
             if len(unique) <= MAX_VALUES:
                 for value in unique:  # в строке — точное значение (подпись округлена)
-                    item = QListWidgetItem(label_value(value))
+                    item = QListWidgetItem(label_value(value, exact=True))
                     item.setData(Qt.ItemDataRole.UserRole, value)
                     self.values.addItem(item)
             numeric = self.table.is_numeric(name)
@@ -434,7 +435,9 @@ class SplitRow(QWidget):
         name = self.column_name()
         if not name:
             return 1
-        return len(reference.unique(name)) if edges is None else max(0, len(edges) - 1)
+        if edges is None:
+            return len(reference.unique(name))
+        return int(np.count_nonzero(np.histogram(reference.columns[name], bins=edges)[0]))
 
     def config(self) -> tuple:
         """Настройки разделения (чтобы понять, что «маркер по» повторяет «цвет по»)."""
@@ -506,6 +509,8 @@ class AnalysisPage(QWidget):
         self._split_text: dict[str, str] = {}  # подписи разделений последнего пересчёта
         self._x_name: str | None = None
         self._y_name: str | None = None
+        self._plot_options = ("histogram", "count", "mean_std")
+        self._styled_markers = False
         self.last_dir = str(Path.home())
         self.timer = QTimer(self)  # пересчёт строк (только при «строить сразу»)
         self.timer.setSingleShot(True)
@@ -976,6 +981,7 @@ class AnalysisPage(QWidget):
         self.columns_info.setStyleSheet("color: #c00000;" if errors else "")
         if force or self.data.names != old:
             self._fill_columns()
+        if force or self.data.names != old or self.columns_text.toPlainText().strip():
             for row in self.rows:
                 row.set_table(self.data)
 
@@ -1030,16 +1036,22 @@ class AnalysisPage(QWidget):
         """Кривые выборки: по графикам рядом, затем по цвету, затем по маркеру; границы интервалов у всех
         серий одни — по всей выборке (split_edges); у каждой кривой — номера значений цвета и маркера."""
         color, marker, facet = (self.split_rows[key] for key in ("color", "marker", "facet"))
+        if facet.series_count(self.selection, split_edges["facet"]) > MAX_PANELS:
+            raise ValueError(f"графиков рядом больше {MAX_PANELS}")
         marker_off = not marker.column_name() or marker.same_split(color)
+        self._styled_markers = not marker_off
         color_index = {label: k for k, (label, _) in
                        enumerate(color.groups(self.selection, split_edges["color"]))}
         marker_index = ({"": 0} if marker_off else
                         {label: k for k, (label, _) in enumerate(marker.groups(self.selection, split_edges["marker"]))})
         drawn = []
-        for panel, panel_rows in facet.groups(self.selection, split_edges["facet"]):
+        panels = facet.groups(self.selection, split_edges["facet"])
+        for panel, panel_rows in panels:
             for color_label, color_rows in color.groups(panel_rows, split_edges["color"]):
                 parts = [("", color_rows)] if marker_off else marker.groups(color_rows, split_edges["marker"])
                 for marker_label, part in parts:
+                    if len(drawn) == MAX_CURVES:
+                        raise ValueError(f"кривых больше {MAX_CURVES}")
                     key = "; ".join(t for t in (color_label, marker_label) if t)
                     if kind == "histogram":
                         series = histogram(part.columns[x_name], edges, self.norm.currentData(), key)
@@ -1055,8 +1067,7 @@ class AnalysisPage(QWidget):
     def _look(self, d: Drawn) -> dict[str, Any]:
         """Вид кривой: по умолчанию (цвет — по значению «цвет по», маркер и линия — по значению «маркер по»)
         и поверх — правки из списка кривых."""
-        marker = self.split_rows["marker"]
-        styled = bool(marker.column_name()) and not marker.same_split(self.split_rows["color"])
+        styled = self._styled_markers
         colors = self.colors or self._colors(1)
         look = {"visible": True, "color": to_hex(colors[d.color % len(colors)]),
                 "marker": MARKER_CYCLE[d.marker % len(MARKER_CYCLE)] if styled else "o",
@@ -1247,6 +1258,8 @@ class AnalysisPage(QWidget):
         self.pending_compute = False
         self.replot_hint.setVisible(False)
         self._enable_for_kind()
+        kind = self.kind.currentData()
+        self._plot_options = kind, self.norm.currentData(), self.statistic.currentData()
         self._apply_columns()
         self.drawn, self.visible, self.series, self.curves, self.fits = [], [], [], [], []
         self._conditions, self._edges, self._x_name, self._y_name = [], None, None, None
@@ -1263,42 +1276,28 @@ class AnalysisPage(QWidget):
         x_name, y_name = self.x_column.currentData(), self.y_column.currentData()
         self._x_name, self._y_name = x_name, y_name
         if not len(self.selection) or not x_name:
-            self.summary.setText(self._summary(self.kind.currentData(), x_name, y_name, None, self._conditions, []))
+            self.summary.setText(self._summary(kind, x_name, y_name, None, self._conditions, []))
             self._note = "В выборке нет строк — ослабьте условия"
             return self.redraw()
         width, count = _number(self.window_width.text()), _number(self.window_count.text())
-        self._edges = window_edges(self.selection.columns[x_name],
-                                   width=width if width and width > 0 else None,
-                                   count=int(count) if count and count >= 1 else None,
-                                   low=_number(self.window_low.text()), high=_number(self.window_high.text()))
         try:
+            if kind != "points":
+                self._edges = window_edges(self.selection.columns[x_name],
+                                           width=width if width and width > 0 else None,
+                                           count=int(count) if count and count >= 1 else None,
+                                           low=_number(self.window_low.text()), high=_number(self.window_high.text()))
             split_edges = {key: row.edges(self.selection) for key, row in self.split_rows.items()}
         except ValueError as error:
-            self.summary.setText(f"Разделение: {error}.")
-            self._note = f"Разделение: {error}"
+            self.summary.setText(f"Интервалы: {error}.")
+            self._note = f"Интервалы: {error}"
             return self.redraw()
         self._split_text = {key: row.describe(self.selection, split_edges[key])
                             for key, row in self.split_rows.items()}
-        kind = self.kind.currentData()
-        color, marker, facet = (self.split_rows[key] for key in ("color", "marker", "facet"))
-        marker_off = not marker.column_name() or marker.same_split(color)
-        panels_n = facet.series_count(self.selection, split_edges["facet"])
-        curves_n = (panels_n * color.series_count(self.selection, split_edges["color"]) *
-                    (1 if marker_off else marker.series_count(self.selection, split_edges["marker"])))
-        if panels_n > MAX_PANELS or curves_n > MAX_CURVES:  # проверить до построения тысяч групп
+        try:
+            self.drawn = self._split(kind, x_name, y_name, self._edges, split_edges)
+        except ValueError as error:
             self.summary.setText(self._summary(kind, x_name, y_name, self._edges, self._conditions, []))
-            self._note = (f"Слишком много: графиков рядом было бы {panels_n}, кривых — до {curves_n} "
-                          f"(пределы {MAX_PANELS} и {MAX_CURVES}).\nВыберите в «5 Разделение» колонку с "
-                          f"меньшим числом значений или меньше интервалов")
-            return self.redraw()
-        self.drawn = self._split(kind, x_name, y_name, self._edges, split_edges)
-        panels = list(dict.fromkeys(d.panel for d in self.drawn))
-        too_many = (f"графиков рядом было бы {len(panels)} — больше {MAX_PANELS}" if len(panels) > MAX_PANELS else
-                    f"кривых было бы {len(self.drawn)} — больше {MAX_CURVES}" if len(self.drawn) > MAX_CURVES else "")
-        if too_many:
-            self.drawn = []
-            self.summary.setText(self._summary(kind, x_name, y_name, self._edges, self._conditions, []))
-            self._note = (f"Слишком много: {too_many}.\nВыберите в «5 Разделение» колонку с меньшим числом "
+            self._note = (f"Разделение: {error}.\nВыберите в «5 Разделение» колонку с меньшим числом "
                           f"значений или меньше интервалов")
             return self.redraw()
         if not self.drawn:
@@ -1319,7 +1318,7 @@ class AnalysisPage(QWidget):
         if not self.drawn:
             self.summary.setText("Кривых нет — проверьте выборку и разделение.")
             return self._finish(False)
-        kind = self.kind.currentData()
+        kind = self._plot_options[0]
         panels = list(dict.fromkeys(d.panel for d in self.drawn))
         self.colors = self._colors(1 + max((d.color for d in self.drawn), default=0))
         self.visible = [d for d in self.drawn if self._look(d)["visible"]]
@@ -1393,7 +1392,7 @@ class AnalysisPage(QWidget):
             elif kind == "binned":
                 ax.plot(s.x, s.y, marker=look["marker"], linestyle=look["line"], markersize=style["marker"], **common)
             else:
-                marker = look["marker"] if self.styles.get(d.key, {}).get("marker") or self.marker_by.currentData() else "."
+                marker = look["marker"] if self.styles.get(d.key, {}).get("marker") or self._styled_markers else "."
                 ax.plot(s.x, s.y, marker=marker, linestyle="None", markersize=style["marker"] / 2, alpha=0.5,
                         color=look["color"], label=look["label"] or None)
 
@@ -1402,9 +1401,9 @@ class AnalysisPage(QWidget):
         рядом — заголовок графика, подписи осей только с краю, общий заголовок сверху."""
         font = self._style()["font"]
         if kind == "histogram":
-            y_text = NORMS[self.norm.currentData()]
+            y_text = NORMS[self._plot_options[1]]
         elif kind == "binned":
-            y_text = f"{self.selection.label(y_name)}: {STATISTICS[self.statistic.currentData()]}"
+            y_text = f"{self.selection.label(y_name)}: {STATISTICS[self._plot_options[2]]}"
         else:
             y_text = self.selection.label(y_name)
         ax.set_xlabel(self.x_label.text() or self.selection.label(x_name), fontsize=font)
@@ -1450,10 +1449,10 @@ class AnalysisPage(QWidget):
             what = f"{KINDS[kind]}."
         elif kind == "histogram":
             what = (f"Распределение {x_text}: {len(edges) - 1} окон {edges[0]:.4g}…{edges[-1]:.4g}, "
-                    f"{NORMS[self.norm.currentData()]}.")
+                    f"{NORMS[self._plot_options[1]]}.")
         elif kind == "binned":
             what = (f"{self.data.label(y_name)} по окнам {x_text}: {len(edges) - 1} окон {edges[0]:.4g}…"
-                    f"{edges[-1]:.4g}, {STATISTICS[self.statistic.currentData()]}.")
+                    f"{edges[-1]:.4g}, {STATISTICS[self._plot_options[2]]}.")
         else:
             what = f"Точки: X — {x_text}, Y — {self.data.label(y_name)}."
         chosen = "; ".join(_describe(c) for c in conditions) or "все строки"

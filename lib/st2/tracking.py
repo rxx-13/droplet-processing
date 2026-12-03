@@ -192,9 +192,14 @@ class Tracker:
             predicted_poly = np.array([NAN, NAN])
             poly_delta = NAN
 
-        has_poly = not np.any(np.isnan(predicted_poly))
+        has_poly = np.isfinite(predicted_poly).all()
         w = self.piv_weight
-        predicted = w * predicted_piv + (1 - w) * predicted_poly if has_poly else predicted_piv
+        if has_poly and (w == 0 or not np.isfinite(predicted_piv).all()):
+            predicted = predicted_poly
+        elif has_poly and w != 1:
+            predicted = w * predicted_piv + (1 - w) * predicted_poly
+        else:
+            predicted = predicted_piv
 
         # радиус поиска: сужается до погрешности полинома, но не меньше половины исходного
         if math.isnan(poly_delta):

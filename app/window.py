@@ -31,6 +31,7 @@ from app.new_experiment import NewExperimentDialog
 from app.records_page import RecordsPage
 from app.results_page import ResultsPage
 from lib.common.config_edit import current_experiment, set_current_experiment
+from lib.common.jobs import load_module
 
 ROOT = Path(__file__).resolve().parents[1]
 CURRENT_FILE = ROOT / "experiments" / "current.py"  # какой эксперимент обрабатывают скрипты main/
@@ -108,6 +109,7 @@ class MainWindow(QMainWindow):
         self.jobs = JobsPage(self.records, self.save)
         self.jobs.message.connect(lambda text: self.statusBar().showMessage(text, STATUS_MS))
         self.results = ResultsPage(self.records)
+        self.jobs.finished.connect(self._jobs_finished)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.records, "Записи")
         self.tabs.addTab(self.jobs, "Запуск")
@@ -151,13 +153,20 @@ class MainWindow(QMainWindow):
         elif page is self.results:
             self.results.refresh()
 
+    def _jobs_finished(self) -> None:
+        """Обновить открытую вкладку результатов после завершения или остановки обработки."""
+        if self.tabs.currentWidget() is self.results:
+            self.results.refresh(self.results.i)
+
     def save(self) -> bool:
         """Сохранить правки таблицы и настроек (Ctrl+S). True — всё записано."""
         if not self.has_changes:
             self.statusBar().showMessage("Несохранённых правок нет", STATUS_MS)
             return True
+        if self.records.params.has_changes and not self.records.params.can_save():
+            return False
         table = self.records.save() if self.records.has_changes else True
-        params = self.records.params.save() if self.records.params.has_changes else True
+        params = table and (self.records.params.save() if self.records.params.has_changes else True)
         self._update_title()
         return table and params
 
@@ -217,7 +226,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Идёт обработка записей — сначала остановите её (вкладка «Запуск»)", STATUS_MS)
         elif self._confirm_discard():
             try:
-                modules = [importlib.reload(importlib.import_module(f"experiments.{name}.{part}"))
+                modules = [load_module(ROOT / "experiments" / name / f"{part}.py", f"experiments.{name}.{part}")
                            for part in ("settings", "thresholds")]
             except Exception as error:  # ошибка в файле настроек — остаться на прежнем эксперименте
                 QMessageBox.critical(self, "Ошибка в настройках", f"experiments/{name}: {type(error).__name__}: {error}")
@@ -285,13 +294,12 @@ class MainWindow(QMainWindow):
     def reload(self) -> None:
         """Перечитать settings.py и thresholds.py эксперимента и таблицу (F5), пересчитать кадр."""
         try:
-            if isinstance(self.settings, ModuleType):
-                self.settings = importlib.reload(self.settings)
-            if isinstance(self.thresholds, ModuleType):
-                self.thresholds = importlib.reload(self.thresholds)
+            modules = [load_module(Path(module.__file__), module.__name__) if getattr(module, "__file__", None) else module
+                       for module in (self.settings, self.thresholds)]
         except Exception as error:  # ошибка в правленом файле не должна закрывать окно
             QMessageBox.critical(self, "Ошибка в настройках", f"{type(error).__name__}: {error}")
             return
+        self.settings, self.thresholds = modules
         self.records.load(self.settings, self.thresholds)
         self.jobs.refresh()
         if self.tabs.currentWidget() is self.results:

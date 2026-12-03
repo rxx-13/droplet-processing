@@ -144,7 +144,9 @@ class SettingsFile:
             value, text = text, value_text(text)  # имя колонки таблицы
         old = self.settings[name].value
         kinds = kind_of(old), kind_of(value)
-        if kinds[0] != kinds[1] and not (allow_text and kinds == ("число", "строка")):
+        alternate_type = (allow_text and name in {"FPS", "SCALE_MM_PER_PX", "SURFACE_ROW", "BACKGROUND_FRAME"}
+                          and set(kinds) == {"число", "строка"})
+        if kinds[0] != kinds[1] and not alternate_type:
             raise ValueError(f"{name}: нужно {kinds[0]}, а введено {kinds[1]}")
         if text == self.settings[name].text:
             self.edits.pop(name, None)
@@ -160,12 +162,10 @@ class SettingsFile:
         """Забыть правки."""
         self.edits.clear()
 
-    def save(self) -> list[str]:
-        """Записать правки в файл — меняются только тексты изменённых значений — и перечитать его.
-        Возвращает имена записанных значений. Если файл с тех пор, как его прочитали, изменили снаружи
-        (в редакторе, другой программой), он не трогается — ValueError: сначала перечитать (правки останутся)."""
+    def pending_source(self) -> str | None:
+        """Проверить возможность сохранения и собрать новое содержимое файла без записи."""
         if not self.edits:
-            return []
+            return None
         if self.path.read_bytes().decode("utf-8") != self.source:
             raise ValueError(f"{self.path.name} изменили снаружи после того, как он был прочитан. Нажмите F5 "
                              "(несохранённые правки останутся) и сохраните ещё раз.")
@@ -178,6 +178,13 @@ class SettingsFile:
         for name, text in self.edits.items():  # проверка: файл читается, и в нём новые значения
             if written.get(name) != literal(text):
                 raise ValueError(f"{name}: не удалось записать значение {text}")
+        return source
+
+    def save(self) -> list[str]:
+        """Записать проверенные правки, перечитать файл и вернуть имена сохранённых значений."""
+        source = self.pending_source()
+        if source is None:
+            return []
         self.path.write_bytes(source.encode("utf-8"))
         saved = list(self.edits)
         self._read()

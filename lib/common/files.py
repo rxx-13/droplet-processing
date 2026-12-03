@@ -9,6 +9,7 @@
 .dat. Каждое число в формате %16.7e, строки заканчиваются CRLF — побайтно как у MATLAB.
 """
 
+import json
 import math
 import re
 from pathlib import Path
@@ -108,6 +109,26 @@ def load_particles(st1_dir: Path) -> tuple[list[np.ndarray], list[np.ndarray], l
     centers = column("centers_arr", 2)
     radii, xd, yd = ([a.ravel() for a in column(name, 1)] for name in ("radii_arr", "xd_q_arr", "yd_q_arr"))
     return centers, radii, xd, yd
+
+
+def save_particle_frames(particles: Path, first: int, last: int, frames: Frames) -> None:
+    """Запомнить номера и имена файлов кадров рядом с particles.mat для запуска из приложения."""
+    sidecar = particles.with_suffix(".frames.json")
+    temporary = sidecar.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"mtime_ns": particles.stat().st_mtime_ns, "first": first, "last": last,
+                                     "files": [p.name for p in frames.paths[first - 1:last]]}), encoding="utf-8")
+    temporary.replace(sidecar)
+
+
+def particle_frames(particles: Path) -> tuple[int, int, tuple[str, ...]] | None:
+    """Привязка к кадрам для этой версии particles.mat. У старых и внешних результатов её может не быть."""
+    try:
+        info = json.loads(particles.with_suffix(".frames.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if info["mtime_ns"] == particles.stat().st_mtime_ns:
+        return info["first"], info["last"], tuple(info["files"])
+    return None
 
 
 # ------------------------------------------------------------------ .dat

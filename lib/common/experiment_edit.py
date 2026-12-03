@@ -16,6 +16,7 @@ import re
 import shutil
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from openpyxl import Workbook
@@ -133,23 +134,28 @@ def create_experiment(experiments_dir: Path, name: str, images_dir: str | Path, 
     output = project_path(output_dir)
 
     source_text = (source_dir / "settings.py").read_bytes().decode("utf-8")
-    folder.mkdir(parents=True)
-    shutil.copyfile(source_dir / "thresholds.py", folder / "thresholds.py")
     header = (f"# Эксперимент «{name}» — создан {datetime.now():%Y-%m-%d}; настройки и пороги "
               f"скопированы из «{source}».\n")
-    settings_path = folder / "settings.py"
-    settings_path.write_bytes((header + MATLAB_SETTING.sub(r"# \g<0>", source_text)).encode("utf-8"))
-    settings = SettingsFile(settings_path)
-    for key, value in (("IMAGES_DIR", str(images)), ("TABLE_FILE", str(table)), ("OUTPUT_DIR", str(output))):
-        if key not in settings.settings:
-            raise ValueError(f"В settings.py образца «{source}» нет {key}")
-        settings.set_text(key, value_text(value))
-    for key in ("CONDITIONS", "RECORDS"):
-        if key in settings.settings:
-            settings.set_text(key, "[]")
-    settings.save()
+    with TemporaryDirectory(dir=experiments_dir, prefix=".experiment-") as staging:
+        pending = Path(staging) / name
+        pending.mkdir()
+        settings_path = pending / "settings.py"
+        settings_path.write_bytes((header + MATLAB_SETTING.sub(r"# \g<0>", source_text)).encode("utf-8"))
+        settings = SettingsFile(settings_path)
+        for key, value in (("IMAGES_DIR", str(images)), ("TABLE_FILE", str(table)), ("OUTPUT_DIR", str(output))):
+            if key not in settings.settings:
+                raise ValueError(f"В settings.py образца «{source}» нет {key}")
+            settings.set_text(key, value_text(value))
+        for key in ("CONDITIONS", "RECORDS"):
+            if key in settings.settings:
+                settings.set_text(key, "[]")
+        settings.save()
+        shutil.copyfile(source_dir / "thresholds.py", pending / "thresholds.py")
 
-    if not table.exists():
-        create_table(table, table_columns(source_text), _rows_by_subfolders(images))
-    output.mkdir(parents=True, exist_ok=True)
+        table_target = pending / table.relative_to(folder) if table.is_relative_to(folder) else table
+        output_target = pending / output.relative_to(folder) if output.is_relative_to(folder) else output
+        if not table_target.exists():
+            create_table(table_target, table_columns(source_text), _rows_by_subfolders(images))
+        output_target.mkdir(parents=True, exist_ok=True)
+        pending.rename(folder)
     return folder

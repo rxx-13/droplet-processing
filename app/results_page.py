@@ -5,13 +5,15 @@ from pathlib import Path
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
+from matplotlib.image import imread
 from PySide6.QtCore import QSignalBlocker, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QLabel, QPushButton,
                                QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+from scipy.io.matlab import MatReadError
 
 from app.records_page import RESULT_FILES, RecordsPage
-from app.st4_results import AreaChoice, AreaPicker, configured_areas, measure_area, read_summary, read_tracks
+from app.st4_results import AreaChoice, AreaPicker, configured_areas, has_current_st4, legacy_areas, load_area, read_summary
 from lib.common import files
 from lib.st2.tracking import draw_tracks
 from lib.st4.areas import draw_area
@@ -59,9 +61,12 @@ class ResultsPage(QWidget):
         super().__init__()
         self.records = records
         self.i = -1  # показанная запись (строка таблицы)
+        self.record_key: tuple[str, str, str] | None = None
         self.area_summaries = []
         self.area_st2_paths: list[Path | None] = []
         self.area_errors: dict[int, str] = {}
+        self.area_choices: set[AreaChoice] = set()
+        self.area_settings_error = ""
         self.record_box = QComboBox()
         self.record_box.setMinimumWidth(420)
         self.record_box.currentIndexChanged.connect(lambda _: self.show_record(self.record_box.currentData()))
@@ -75,7 +80,7 @@ class ResultsPage(QWidget):
             self.folder_buttons[stage] = b
         refresh = QPushButton("Обновить")
         refresh.setToolTip("перечитать результаты (например, после обработки скриптами main/)")
-        refresh.clicked.connect(lambda: self.refresh(self.i))
+        refresh.clicked.connect(lambda: self.refresh(self.i, scan=True))
         top.addWidget(refresh)
         top.addStretch(1)
 
@@ -130,9 +135,13 @@ class ResultsPage(QWidget):
         layout.addWidget(self.tabs, 1)
         layout.addLayout(top)
 
-    def refresh(self, i: int | None = None) -> None:
+    def refresh(self, i: int | None = None, *, scan: bool = False) -> None:
         """Перечитать список записей и результаты; показать запись i (по умолчанию — текущую на «Записях»)."""
+        if scan:
+            self.records.refresh_results()
         table = self.records.table
+        if table is not None and i == self.i and self.record_key is not None:
+            i = table.row_for(self.record_key)
         i = self.records.i if i is None or i < 0 else i
         with QSignalBlocker(self.record_box):
             self.record_box.clear()
@@ -163,6 +172,8 @@ class ResultsPage(QWidget):
     def show_record(self, i: int | None) -> None:
         """Показать запись и синхронизировать списки двух вкладок."""
         self.i = -1 if i is None else i
+        table = self.records.table
+        self.record_key = table.row_key(self.i) if table is not None and 0 <= self.i < len(table) else None
         with QSignalBlocker(self.record_box), QSignalBlocker(self.area_records):
             self.record_box.setCurrentIndex(self.record_box.findData(self.i))
             if 0 <= self.i < self.area_records.rowCount():
@@ -183,11 +194,14 @@ class ResultsPage(QWidget):
         if path is None or not path.exists():
             self.tracks_info.setText("Траекторий нет: запустите st2 для этой записи (вкладка «Запуск»)")
         else:
-            tracks = files.load_cell(path, "p_arr")
-            long_tracks = sum(t.shape[0] > self.records.thresholds.TRACKS_PLOT_MIN_POINTS for t in tracks)
-            draw_tracks(self.tracks_figure.add_subplot(), tracks, self.records.thresholds.TRACKS_PLOT_MIN_POINTS)
-            self.tracks_info.setText(f"траекторий {len(tracks)}, из них длиннее "
-                                     f"{self.records.thresholds.TRACKS_PLOT_MIN_POINTS} точек — {long_tracks}; {path}")
+            try:
+                tracks = files.load_cell(path, "p_arr")
+                minimum = self.records.thresholds.TRACKS_PLOT_MIN_POINTS
+                long_tracks = sum(t.shape[0] > minimum for t in tracks)
+                draw_tracks(self.tracks_figure.add_subplot(), tracks, minimum)
+                self.tracks_info.setText(f"траекторий {len(tracks)}, из них длиннее {minimum} точек — {long_tracks}; {path}")
+            except (OSError, TypeError, ValueError, KeyError, IndexError, MatReadError) as error:
+                self.tracks_info.setText(f"Не удалось прочитать траектории st2: {error}")
         self.tracks_canvas.draw_idle()
 
     def _refresh_areas(self) -> None:
@@ -211,12 +225,25 @@ class ResultsPage(QWidget):
                 self.area_summaries.append(summary)
                 st2 = self._folder("st2", row)
                 path = st2 / RESULT_FILES["st2"][1] if st2 is not None else None
-                self.area_st2_paths.append(path if path is not None and path.is_file() else None)
+                path = path if path is not None and path.is_file() else None
+                self.area_st2_paths.append(path)
+                if status == "✓" and path is not None and not has_current_st4(folder, path):
+                    status = "st2 новее"
                 self.area_records.setItem(row, 0, QTableWidgetItem(self.records.table.name(row)))
                 self.area_records.setItem(row, 1, QTableWidgetItem(status))
+        self.area_settings_error = ""
+        try:
+            self.area_choices = configured_areas(self.records.settings)
+        except ValueError as error:
+            self.area_choices = set()
+            self.area_settings_error = str(error)
+        if not self.area_choices:
+            for row, (summary, path) in enumerate(zip(self.area_summaries, self.area_st2_paths)):
+                self.area_choices.update(summary)
+                if not summary and path is not None:
+                    self.area_choices.update(legacy_areas(self.records.settings, self.records.table.record(row)))
         with QSignalBlocker(self.area_picker):
-            choices = configured_areas(self.records.settings)
-            self.area_picker.set_areas(choices or {choice for summary in self.area_summaries for choice in summary})
+            self.area_picker.set_areas(self.area_choices)
         self._fill_area_counts()
 
     def _area_selected(self) -> None:
@@ -229,11 +256,14 @@ class ResultsPage(QWidget):
         choice = self.area_picker.choice()
         for row, summary in enumerate(self.area_summaries):
             stat = summary.get(choice)
-            count = f"{stat[2]:.0f}" if stat is not None else "по st2" if choice and self.area_st2_paths[row] else "—"
+            st2 = self.area_st2_paths[row]
+            stale = self.area_records.item(row, 1).text() == "st2 новее"
+            count = (f"{stat[2]:.0f}" if stat is not None and not stale else "по st2" if choice and st2 else "—")
             self.area_records.setItem(row, 2, QTableWidgetItem(count))
         self.area_records.setEnabled(choice is not None)
-        self.areas_info.setText("" if self.area_picker.areas else "В эксперименте нет настроенной сетки или готовых областей st4")
-        self.areas_info.setVisible(not self.area_picker.areas)
+        fallback = "" if self.area_picker.areas else "В эксперименте нет настроенной сетки или готовых областей st4"
+        self.areas_info.setText(self.area_settings_error or fallback)
+        self.areas_info.setVisible(bool(self.areas_info.text()))
 
     def _draw_area(self) -> None:
         """Показать выбранную область текущей записи по результатам st4."""
@@ -255,30 +285,34 @@ class ResultsPage(QWidget):
 
     def _show_area(self, choice: AreaChoice) -> str:
         """Заполнить таблицу, нарисовать область и вернуть пояснение для записи."""
-        st2_path = self.area_st2_paths[self.i]
-        if st2_path is not None:
-            record = self.records.table.record(self.i)
-            settings, thresholds = self.records.settings, self.records.thresholds
-            result = measure_area(record, settings, choice, st2_path)
-            _fill_table(self.area_table, result.data)
-            self.area_records.item(self.i, 2).setText(str(len(result.data)))
-            top, bottom = self.area_figure.subplots(2, 1)
-            draw_area(top, bottom, result.tracks, result.inside, result.means, result.area,
-                      result.scale, record.cx, record.cy,
-                      thresholds.AREA_PLOT_ARROW_SCALE, thresholds.AREA_PLOT_Y_LIMITS_MM)
-            return f"Траекторий в области: {len(result.data)}"
-        if self.i in self.area_errors:
-            return f"Ошибка чтения st4: {self.area_errors[self.i]}"
         folder = self._folder("st4")
-        if folder is None or not (folder / RESULT_FILES["st4"][1]).is_file():
-            return "Результатов st4 для этой записи нет"
-        if choice not in self.area_summaries[self.i]:
-            path = folder / f"{choice.filename}.dat"
-            if path.is_file():
-                data = files.load_dat(path)
-                if data.shape == (1, 1) and data[0, 0] == 0:
-                    return "0 траекторий в выбранной области"
+        record = self.records.table.record(self.i)
+        if folder is None or record is None:
+            return "У записи нет результатов"
+        result = load_area(record, self.records.settings, choice, folder, self.area_st2_paths[self.i],
+                           self.area_summaries[self.i], self.area_choices)
+        if result is None:
+            if self.i in self.area_errors:
+                return f"Ошибка чтения st4: {self.area_errors[self.i]}"
             return "Выбранной области нет в st4. Для расчёта нужны траектории st2."
-        data = read_tracks(folder, choice)
-        _fill_table(self.area_table, data)
-        return f"Траекторий в области: {len(data)}. Для графика нужны результаты st2."
+        _fill_table(self.area_table, result.data)
+        n = len(result.data)
+        self.area_records.item(self.i, 2).setText(str(n))
+        if (measurement := result.measurement) is not None:
+            thresholds = self.records.thresholds
+            top, bottom = self.area_figure.subplots(2, 1)
+            draw_area(top, bottom, measurement.tracks, measurement.inside, measurement.means, measurement.area,
+                      measurement.scale, record.cx, record.cy,
+                      thresholds.AREA_PLOT_ARROW_SCALE, thresholds.AREA_PLOT_Y_LIMITS_MM)
+            note = f". Ошибка в st4: {result.warning}" if result.warning else ""
+            return f"Траекторий в области: {n} · пересчитано из st2{note}"
+        png = folder / f"{choice.filename}.png"
+        if n and png.is_file():
+            try:
+                picture = imread(png)
+            except (OSError, ValueError):
+                return f"Траекторий в области: {n} · сохранённый st4. Рисунок не читается."
+            ax = self.area_figure.add_subplot()
+            ax.imshow(picture)
+            ax.set_axis_off()
+        return f"Траекторий в области: {n} · сохранённый st4"

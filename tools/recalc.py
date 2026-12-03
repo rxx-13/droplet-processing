@@ -25,18 +25,19 @@ from lib.common.records import read_records  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def ready(record) -> bool:
-    """Готова ли запись ко всем стадиям: есть диапазон кадров, rim и центр."""
-    return (record.has_frames and record.rim is not None
-            and record.cx is not None and record.cy is not None)
+def ready(record, stages: tuple[str, ...] = STAGES) -> bool:
+    """Есть ли в записи поля для выбранных стадий."""
+    return (("st1" not in stages or (record.has_frames and record.rim is not None))
+            and ("st4" not in stages or (record.cx is not None and record.cy is not None)))
 
 
 def build_jobs(names: list[str], stages: tuple[str, ...]) -> tuple[list[Job], list[str]]:
     """Задания на готовые записи экспериментов names; возвращает задания и ошибки чтения настроек/таблиц."""
     jobs: list[Job] = []
     errors: list[str] = []
+    destinations = set()
     job_id = 1
-    for name in names:
+    for name in dict.fromkeys(names):
         folder = ROOT / "experiments" / name
         settings_file, thresholds_file = folder / "settings.py", folder / "thresholds.py"
         try:
@@ -46,8 +47,15 @@ def build_jobs(names: list[str], stages: tuple[str, ...]) -> tuple[list[Job], li
             errors.append(f"{name}: {type(error).__name__}: {error}")
             print(f"{name}: ОШИБКА чтения настроек/таблицы: {type(error).__name__}: {error}", flush=True)
             continue
-        good = [record for record in records if ready(record)]
-        skipped = [record.name for record in records if not ready(record)]
+        good = []
+        skipped = []
+        for record in records:
+            destination = record.st1_dir(Path(settings.OUTPUT_DIR)).resolve()
+            if not ready(record, stages) or destination in destinations:
+                skipped.append(record.name)
+                continue
+            destinations.add(destination)
+            good.append(record)
         note = f", пропущено {len(skipped)}" if skipped else ""
         print(f"{name}: {len(good)} записей{note}", flush=True)
         for record in good:
@@ -76,10 +84,14 @@ def main(argv: list[str] | None = None) -> int:
     workers = min(args.workers or max(1, cpus - 1), cpus)  # не больше числа ядер
     print(f"Всего записей: {len(jobs)}, стадии: {', '.join(stages)}, одновременно процессов: {workers}", flush=True)
     if not jobs:
-        return 1 if errors else 0
+        return 1
 
     runner = JobRunner(workers)
-    runner.submit(jobs)
+    try:
+        runner.submit(jobs)
+    except OSError as error:
+        print(f"Не удалось прочитать настройки запуска: {error}", flush=True)
+        return 1
     started = time.time()
     done_stages = 0
     finished: set[int] = set()

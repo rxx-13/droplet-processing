@@ -22,7 +22,9 @@
 """
 
 import io
+import math
 import shutil
+from tempfile import NamedTemporaryFile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,6 +34,7 @@ from typing import Any, Callable, Iterator
 from openpyxl import load_workbook
 
 from .records import COLUMN_NAMES, REQUIRED_COLUMNS, Record, _integer, _number, _text, project_path
+from .xlsx_cache import restore_formula_cache
 
 
 class TableSaveError(Exception):
@@ -127,7 +130,8 @@ def read_table(path: Path) -> tuple[list[str], dict[str, str], list[TableRow]]:
 
 
 def save_cells(path: Path, cells: dict[tuple[int, str], Any], names: dict[int, str], name_header: str,
-               new_columns: dict[str, str] | None = None) -> None:
+               new_columns: dict[str, str] | None = None,
+               originals: dict[tuple[int, str], Any] | None = None) -> None:
     """Записать ячейки {(строка Excel, заголовок): значение} в первый лист файла, остальное не трогая.
 
     names — {строка Excel: rec_name, который должен в ней стоять}; не совпало — TableSaveError.
@@ -135,9 +139,11 @@ def save_cells(path: Path, cells: dict[tuple[int, str], Any], names: dict[int, s
     свободной колонки, описание — в строку 2. Книга сначала собирается в памяти и только потом пишется
     в файл одним разом: если файл открыт в Excel, он остаётся прежним.
     """
-    workbook = load_workbook(path)
+    source = path.read_bytes()
+    workbook = load_workbook(io.BytesIO(source))
     sheet = workbook.worksheets[0]
     headers = [_text(c.value) for c in sheet[1]]
+    edited = set()
     for header, description in (new_columns or {}).items():
         if header in headers:
             continue
@@ -145,6 +151,7 @@ def save_cells(path: Path, cells: dict[tuple[int, str], Any], names: dict[int, s
         sheet.cell(1, column).value = header
         if not _text(sheet.cell(2, column).value):
             sheet.cell(2, column).value = description
+        edited.update((sheet.title, row, column) for row in (1, 2))
         headers += [""] * (column - len(headers))
         headers[column - 1] = header
     for header in {name_header, *(h for _, h in cells)}:
@@ -157,16 +164,39 @@ def save_cells(path: Path, cells: dict[tuple[int, str], Any], names: dict[int, s
             raise TableSaveError(
                 f"В строке {row} таблицы {path.name} теперь «{actual}», а не «{expected}» — таблицу правили "
                 "в Excel? Перечитайте её (F5) и повторите правку.")
+    if originals:
+        previous = load_workbook(io.BytesIO(source), data_only=True)
+        try:
+            for (row, header), expected in originals.items():
+                actual = previous.worksheets[0].cell(row, headers.index(header) + 1).value
+                if not same_value(actual, expected) and not same_value(actual, cells[row, header]):
+                    raise TableSaveError(f"Ячейку «{header}» в строке {row} правили в Excel. "
+                                         "Перечитайте таблицу (F5) и повторите правку.")
+        finally:
+            previous.close()
     for (row, header), value in cells.items():
-        sheet.cell(row, headers.index(header) + 1).value = value
+        column = headers.index(header) + 1
+        edited.add((sheet.title, row, column))
+        sheet.cell(row, column).value = value
     buffer = io.BytesIO()
     workbook.save(buffer)
+    output = restore_formula_cache(source, buffer.getvalue(), workbook, edited)
+    workbook.close()
+    temporary = None
     try:
-        path.write_bytes(buffer.getvalue())
+        with NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}-", suffix=".xlsx", delete=False) as file:
+            temporary = Path(file.name)
+        temporary.write_bytes(output)
+        if path.read_bytes() != source:
+            raise TableSaveError("Таблицу правили в Excel во время сохранения. Перечитайте её и повторите правку.")
+        temporary.replace(path)
     except PermissionError:
         raise TableSaveError(
             f"Не удалось записать {path.name}: таблица открыта в Excel. Закройте её в Excel "
             "и сохраните ещё раз.") from None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 class EditableTable:
@@ -372,6 +402,16 @@ class EditableTable:
         """rec_name строки i (с учётом правок)."""
         return _text(self.value(i, self.column("rec_name")))
 
+    def row_key(self, i: int) -> tuple[str, str, str]:
+        """Идентичность записи для повторного поиска после перечитывания таблицы."""
+        side = _text(self.value(i, self.column("images_path_side"))).replace("\\", "/").rstrip("/")
+        return str(self.path), self.name(i), side
+
+    def row_for(self, key: tuple[str, str, str] | None) -> int | None:
+        """Индекс однозначно найденной записи, если она ещё есть в таблице."""
+        matches = [i for i in range(len(self)) if self.row_key(i) == key] if key is not None else []
+        return matches[0] if len(matches) == 1 else None
+
     # --- ввод
     def is_text(self, header: str) -> bool:
         """Текстовая ли колонка: rec_name, images_path_side или колонка, где есть только текст."""
@@ -399,6 +439,8 @@ class EditableTable:
             if self.is_numeric(header):
                 raise ValueError(f"в колонке {header} должно быть число") from None
             return text
+        if not math.isfinite(number):
+            raise ValueError(f"в колонке {header} должно быть конечное число")
         return int(number) if number.is_integer() and abs(number) < 1e15 else number
 
     # --- запись таблицы как Record
@@ -502,7 +544,9 @@ class EditableTable:
         name_header = self.column("rec_name")
         cells = {(self.rows[i].excel_row, header): value for (i, header), value in self.changes.items()}
         names = {self.rows[i].excel_row: _text(self.original(i, name_header)) for i, _ in self.changes}
-        save_cells(self.path, cells, names, name_header, dict(self.new_columns))
+        originals = {(self.rows[i].excel_row, header): self.original(i, header)
+                     for i, header in self.changes if header not in self.new_columns}
+        save_cells(self.path, cells, names, name_header, dict(self.new_columns), originals)
         self.headers, self.descriptions, self.rows = read_table(self.path)
         self.changes, self.new_columns = {}, {}
         self.clear_history()

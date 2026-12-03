@@ -102,6 +102,26 @@ def area_file_name(height_mm: float, low_edge_mm: float) -> str:
             f"pologenie_nizhnego_kraya_oblasti_po_visote_ot_poverhnosti  {low_edge_mm:.1f} mm")
 
 
+def area_grid_mm(settings) -> tuple[tuple[float, ...], tuple[float, ...]] | None:
+    """Проверить и вернуть отступы и высоты st4 в мм. Для старой сетки в px вернуть None."""
+    names = ("AREA_LOW_EDGES_MM", "AREA_HEIGHTS_MM")
+    if not any(hasattr(settings, name) for name in names):
+        return None
+    try:
+        values = [getattr(settings, name) for name in names]
+        if any(isinstance(group, str) for group in values):
+            raise TypeError
+        offsets, heights = (tuple(dict.fromkeys(float(value) for value in group)) for group in values)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise ValueError("задайте числовые списки AREA_LOW_EDGES_MM и AREA_HEIGHTS_MM") from error
+    if not offsets or not heights or not np.isfinite(offsets + heights).all() or min(heights) <= 0:
+        raise ValueError("задайте конечные нижние границы и положительные высоты st4 в миллиметрах")
+    filenames = {area_file_name(height, offset) for offset in offsets for height in heights}
+    if len(filenames) != len(offsets) * len(heights):
+        raise ValueError("разные области st4 дают одинаковые имена файлов при округлении до 0,1 мм")
+    return offsets, heights
+
+
 # ------------------------------------------------------------------ график
 
 AREA_GREEN = "#00b400"  # средние положения и скорости: зелёный ярче, чем "g" у matplotlib (у MATLAB "g" — ярко-зелёный)

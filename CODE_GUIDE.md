@@ -150,9 +150,10 @@ run.py → MainWindow (window.py)                  две части: «Обра
 │     JobRunner (lib/common/jobs.py)             по процессу на запись; в процессе run_job → process_record из main/
 │     сообщения процессов (ход работы, итог)     → колонка «Ход», общий лог, счётчики
 ├─ ResultsPage (results_page.py)                 вкладка «Результаты»
-│     draw_tracks ← ptv_unfiltered.mat; _all_stat.dat; draw_area ← tracks_in_area, границы области из её .mat
+│     draw_tracks ← ptv_unfiltered.mat; AreaPicker → load_area из st4_results.py
 └─ AnalysisPage (analysis_page.py)               часть «Обработка результатов» (от эксперимента не зависит)
-      find_sources, load (lib/analysis/dataset.py) ← итоговые .mat / .dat st4 + параметры записей из таблиц
+      find_sources (lib/analysis/dataset.py); AreaPicker → ExperimentAreas.load → load_area
+      load_area берёт сохранённую область st4 или пересчитывает её по st2; в сводку добавляются колонки XLSX
       computed_columns (lib/analysis/formulas.py)    свои колонки «имя = формула»
       ConditionRow → Condition.mask; window_edges; split / split_intervals (графики рядом → цвет → маркер) →
       histogram / binned / points (lib/analysis/stats.py) → Drawn (кривая: график, подпись, вид) → _draw
@@ -177,6 +178,8 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `load_cell` | ячейка из .mat → список | `load_particles`, main/st4, `ResultsPage`, tests | — | load |
 | `save_mat` | запись .mat | main/st1, main/st4, `save_tracks` | — | save |
 | `load_particles` | капли из particles.mat по кадрам | main/st2, `RecordPreview._load_matlab`, `RecordsPage`, `SavedResults`, tests | `load_cell` | — |
+| `save_particle_frames` | записывает диапазон и имена кадров для версии particles.mat рядом с результатом | `run_job` | — | — |
+| `particle_frames` | читает подтверждённую привязку к файлам кадров, если она есть | `RecordsPage` | — | — |
 | `_dat_number` | число в формате %16.7e | `save_dat` | — | — |
 | `save_dat` | таблица в .dat как save -ascii | main/st4 | `_dat_number` | save -ascii |
 | `load_dat` | .dat → таблица | `ResultsPage`, tests | — | load |
@@ -214,6 +217,8 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `format_value` | значение ячейки → текст поля ввода | `RecordsPage`, `TableEditor` | — | — |
 | `read_table` | все колонки (заголовки, описания) и строки с rec_name | `EditableTable` | `TableRow`, `_text` | — |
 | `save_cells` | запись изменённых ячеек в xlsx (остальное не трогается) и новых колонок | `EditableTable.save` | `_text` | — |
+| `EditableTable.row_key` | идентичность записи при перечитывании таблицы | `RecordsPage`, `JobsPage` | — | — |
+| `EditableTable.row_for` | найти запись по однозначному ключу | `RecordsPage` | `EditableTable.row_key` | — |
 | `EditableTable` | таблица с несохранёнными правками и историей отмены | `RecordsPage`, `TableEditor`, tests | `read_table` | — |
 | `EditableTable.dirty` | есть ли несохранённые правки (ячейки или новые колонки) | `RecordsPage`, `TableEditor` | — | — |
 | `EditableTable.column` | заголовок колонки величины (rim или rim_new, cx или c_x …) | `EditableTable`, `RecordsPage` | `COLUMN_NAMES` | — |
@@ -246,6 +251,14 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `EditableTable.save` | копия таблицы, запись правок и новых колонок, перечитывание, очистка истории | `RecordsPage.save` | `save_cells`, `read_table`, `clear_history` | — |
 | `EditableTable.discard` | «вернуть как в файлах»: перечитать таблицу, очистить историю | `RecordsPage.discard` | `read_table`, `clear_history` | — |
 
+### [lib/common/xlsx_cache.py](lib/common/xlsx_cache.py) — кэш формул Excel
+
+| Функция | Назначение |
+| --- | --- |
+| `_sheets` | находит XML листов в книге |
+| `_references` | разбирает прямые ссылки в формуле |
+| `restore_formula_cache` | сохраняет готовые значения формул, чьи зависимости не затронуты правками |
+
 ### [lib/common/config_edit.py](lib/common/config_edit.py) — файлы настроек для приложения
 
 | Функция | Что делает | Кто вызывает | Использует | MATLAB |
@@ -265,6 +278,7 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `SettingsFile.changed` | есть ли правки (у значения или в файле) | `ParamsPanel` | — | — |
 | `SettingsFile.discard` | забыть правки | `ParamsPanel.discard` | — | — |
 | `SettingsFile.save` | записать в файл только изменённые значения, перечитать | `ParamsPanel.save`, tests | `parse_settings`, `literal` | — |
+| `SettingsFile.pending_source` | проверить внешние изменения и собрать исходник до записи | `ParamsPanel.can_save`, `SettingsFile.save` | `parse_settings`, `literal` | — |
 | `current_experiment` | эксперимент, выбранный в experiments/current.py | `MainWindow`, tests | — | — |
 | `set_current_experiment` | выбрать эксперимент в experiments/current.py (комментарии остаются) | `MainWindow._make_current`, tests | — | — |
 
@@ -328,6 +342,7 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `binned` | статистика y по окнам x: среднее ± СКО, ± ошибка среднего, медиана, число | `AnalysisPage._split`, tests | `_window_index` | — |
 | `points` | точки (x, y) без NaN | `AnalysisPage._split` | — | — |
 | `label_value` | значение для подписи (целые — без «.0») | `split`, `split_intervals`, `ConditionRow` | — | — |
+| `_group_indices` | группы индексов строк с одинаковым значением | `split`, `split_intervals` | — | — |
 | `split` | серии по значениям колонки | `SplitRow.groups` (цвет, маркер, графики рядом), tests | `DataTable.unique`, `DataTable.take` | — |
 | `split_intervals` | серии по интервалам числовой колонки: подпись «r 0…100», пустые интервалы пропускаются | `SplitRow.groups`, tests | `_window_index`, `DataTable.take` | — |
 | `parse_edges` | границы интервалов из строки «0, 100, 200» (по возрастанию, повторы убираются) | `SplitRow.edges`, tests | — | — |
@@ -476,6 +491,7 @@ run.py → MainWindow (window.py)                  две части: «Обра
 | `segments_intersect` | пересечения отрезков | `tracks_in_area` | — | lineSegmentIntersect |
 | `tracks_in_area` | средние по траекториям в области | main/st4, `ResultsPage` | `segments_intersect` | st4_…_v1_function2 |
 | `area_file_name` | имя файла области | main/st4, `ResultsPage` | — | sprintf имени |
+| `area_grid_mm` | проверяет размеры областей в мм и уникальность имён файлов | `run_job`, `configured_areas` | `area_file_name` | — |
 | `draw_area` | картинка области на двух осях | `plot_area`, `ResultsPage` | `px_to_mm` | plot, quiver |
 | `plot_area` | картинка области в файл | main/st4 | `draw_area` | saveas |
 
@@ -552,7 +568,9 @@ run.py → MainWindow (window.py)                  две части: «Обра
     `JobsPage` — вкладка «Запуск» (`refresh`, `set_checked`, `start`, `stop`,
     разбор сообщений процессов — `_poll`, `_handle`, итог — `_finish`);
   - [results_page.py](app/results_page.py): `ResultsPage` — вкладка «Результаты» (`refresh`, `show_record`,
-    `_draw_tracks`, `_fill_summary`, `_area_selected`, `open_folder`);
+    `_draw_tracks`, `_refresh_areas`, `_area_selected`, `open_folder`);
+  - [st4_results.py](app/st4_results.py): `AreaPicker` — выбор нижней границы и высоты, `load_area` —
+    общее чтение или пересчёт области для просмотра и импорта, `ExperimentAreas` — индекс и импорт записей;
   - [analysis_page.py](app/analysis_page.py): `AnalysisPage` — часть «Обработка результатов», раскладка как
     в LabPlot (`_build`, `_panel`): слева данные, в середине кнопка «Перестроить график» с флажком «строить
     сразу после правок», сводка (`_summary`), график и таблица, справа свойства; разделы — `Section`

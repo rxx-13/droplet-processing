@@ -16,7 +16,9 @@
 """
 
 import os
+from collections import Counter
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor
@@ -97,7 +99,9 @@ class JobsPage(QWidget):
         self.records, self.save = records, save
         self.runner: JobRunner | None = None
         self.next_id = 1
-        self.rows: dict[int, int] = {}  # номер задания -> строка таблицы
+        self.rows: dict[int, tuple[str, str, str]] = {}  # номер задания -> ключ записи
+        self.keys: list[tuple[str, str, str]] = []
+        self.row_indices: dict[tuple[str, str, str], int] = {}
         self.counts = {"done": 0, "error": 0, "stopped": 0, "total": 0}
 
         self.stage_boxes = {stage: QCheckBox(stage) for stage in STAGES}
@@ -180,11 +184,18 @@ class JobsPage(QWidget):
         return self.records.readiness(self.records.table.record(i))
 
     def refresh(self) -> None:
-        """Список записей — по таблице и отметкам результатов вкладки «Записи» (флажки и «Ход» остаются,
-        если число записей не изменилось)."""
+        """Обновить записи, сохраняя флажки и ход обработки по ключу записи."""
         table = self.records.table
         n = len(table) if table is not None else 0
-        keep = self.list.rowCount() == n
+        checked = {self.keys[i] for i in self.checked()}
+        statuses = {key: (self.list.item(i, len(COLUMNS) - 1).text(),
+                          self.list.item(i, len(COLUMNS) - 1).foreground()) for i, key in enumerate(self.keys)}
+        keys = [table.row_key(i) for i in range(n)]
+        if keys != self.keys:
+            self.painter.last = None
+        self.keys = keys
+        counts = Counter(keys)
+        self.row_indices = {key: i for i, key in enumerate(keys) if counts[key] == 1}
         self.list.setRowCount(n)
         for i in range(n):
             ready = self._readiness(i)
@@ -200,11 +211,12 @@ class JobsPage(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             name = self.list.item(i, 0)
             name.setFlags(name.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            if not keep:
-                name.setCheckState(Qt.CheckState.Unchecked)
+            name.setCheckState(Qt.CheckState.Checked if keys[i] in checked else Qt.CheckState.Unchecked)
             self.list.item(i, 1).setForeground(QBrush(QColor("#1a8f1a" if ready == "✓" else "#808080")))
-            if self.list.item(i, len(COLUMNS) - 1) is None or not keep:
-                self.list.setItem(i, len(COLUMNS) - 1, QTableWidgetItem(""))
+            text, color = statuses.get(keys[i], ("", QBrush()))
+            item = QTableWidgetItem(text)
+            item.setForeground(color)
+            self.list.setItem(i, len(COLUMNS) - 1, item)
 
     def _mark(self, condition: Callable[[int], bool]) -> None:
         """Поставить флажки записям, для которых condition(i) истинно, остальным — снять."""
@@ -221,6 +233,8 @@ class JobsPage(QWidget):
 
     def _status(self, i: int, text: str, color: str = "#000000") -> None:
         """Колонка «Ход» записи i."""
+        if i < 0:
+            return
         item = self.list.item(i, len(COLUMNS) - 1)
         item.setText(text)
         item.setForeground(QBrush(QColor(color)))
@@ -237,8 +251,8 @@ class JobsPage(QWidget):
         if self.running:
             return
         stages = tuple(stage for stage, box in self.stage_boxes.items() if box.isChecked())
-        rows = self.checked()
-        if not stages or not rows:
+        keys = list(dict.fromkeys(self.keys[i] for i in self.checked()))
+        if not stages or not keys:
             self.message.emit("Отметьте записи и стадии")
             return
         if self.records.has_changes or self.records.params.has_changes:
@@ -247,27 +261,46 @@ class JobsPage(QWidget):
                 "Сохранить правки и запустить?", QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
             if answer != QMessageBox.StandardButton.Save or not self.save():
                 return
+        self.refresh()
         files = self.records.params.files
         if "settings" not in files or "thresholds" not in files:
             self.message.emit("Настройки эксперимента не из файлов — запустить нельзя")
             return
         jobs = []
-        for i in rows:
-            record = self.records.table.record(i)
-            if record is None or not record.has_frames:
-                self._status(i, "пропущена: нет диапазона кадров", "#808080")
+        destinations = set()
+        for key in keys:
+            i = self.row_indices.get(key)
+            if i is None:
                 continue
+            record = self.records.table.record(i)
+            if record is None:
+                self._status(i, "пропущена: нет пути записи", "#808080")
+                continue
+            if "st1" in stages and not record.has_frames:
+                self._status(i, "пропущена: нет диапазона кадров для st1", "#808080")
+                continue
+            destination = record.st1_dir(Path(self.records.settings.OUTPUT_DIR)).resolve()
+            if destination in destinations:
+                self._status(i, "пропущена: совпадает папка результата", "#808080")
+                continue
+            destinations.add(destination)
             jobs.append(Job(self.next_id, record, stages, str(files["settings"].path), str(files["thresholds"].path)))
-            self.rows[self.next_id] = i
+            self.rows[self.next_id] = key
             self.next_id += 1
             self._status(i, "ждёт очереди", "#808080")
         if not jobs:
-            self.message.emit("Нечего запускать: у отмеченных записей нет диапазона кадров")
+            self.message.emit("Нет подходящих записей для запуска. Проверьте путь, диапазон кадров и дубликаты.")
             return
         if self.runner is None or self.runner.workers != self.workers.value():
             self.runner = JobRunner(self.workers.value())
         self.counts = {"done": 0, "error": 0, "stopped": 0, "total": len(jobs)}
-        self.runner.submit(jobs)
+        try:
+            self.runner.submit(jobs)
+        except OSError as error:
+            for job in jobs:
+                self._status(self.row_indices[self.rows[job.id]], "не прочитаны настройки", "#c00000")
+            self.message.emit(f"Не удалось прочитать настройки запуска: {error}")
+            return
         self.log.appendPlainText(f"=== Запуск: {' → '.join(stages)}, записей {len(jobs)} ===")
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
@@ -292,8 +325,8 @@ class JobsPage(QWidget):
     def _handle(self, messages: list[tuple[int, str, str, str]]) -> None:
         """Разобрать сообщения процессов."""
         for job_id, kind, stage, text in messages:
-            i = self.rows[job_id]
-            name = self.records.table.name(i) if i < len(self.records.table) else str(job_id)
+            i = self.row_indices.get(self.rows[job_id], -1)
+            name = self.runner.jobs[job_id].record.name
             if kind == "log":
                 self.log.appendPlainText(f"{stage} {text}")
                 self._status(i, f"{stage}: {text.split(': ', 1)[-1]}")
