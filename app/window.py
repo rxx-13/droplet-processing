@@ -32,8 +32,9 @@ from app.records_page import RecordsPage
 from app.results_page import ResultsPage
 from lib.common.config_edit import current_experiment, set_current_experiment
 from lib.common.jobs import load_module
+from lib.common.records import PROJECT_DIR
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT_DIR
 CURRENT_FILE = ROOT / "experiments" / "current.py"  # какой эксперимент обрабатывают скрипты main/
 STATUS_MS = 20000  # сколько держится сообщение в строке состояния
 

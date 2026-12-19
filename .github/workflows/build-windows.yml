@@ -1,0 +1,73 @@
+name: Build Windows application
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: true
+
+      - name: Install project dependencies
+        run: uv sync --locked --python 3.12.12
+
+      - name: Install PyInstaller
+        run: uv pip install --python .\.venv\Scripts\python.exe "pyinstaller==6.22.3"
+
+      - name: Build Windows executable and ZIP
+        run: .\.venv\Scripts\python.exe tools\build_exe.py
+
+      - name: Upload downloadable ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/DropletProcessing-Windows.zip
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: DropletProcessing-Windows.zip
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          asset=dist/DropletProcessing-Windows.zip
+          if assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
+            if grep -Fxq "$(basename "$asset")" <<< "$assets"; then
+              echo "The release already contains this asset."
+            else
+              gh release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi

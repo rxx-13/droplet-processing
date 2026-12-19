@@ -1,15 +1,18 @@
-# все служебные папки: .venv (окружение Python), .vscode, .claude и т. п.
+# все служебные папки: .venv (окружение Python), .vscode, .codex и т. п.
 .*/
-# кроме памятки для Claude Code (уберите эти две строки, если она в git не нужна)
-!.claude/
-.claude/*
-!.claude/CLAUDE.md
+# конфигурация GitHub Actions
+!/.github/
+# AGENTS.md в корне проекта хранится в git; локальные заметки .codex/ игнорируются.
 
 # кэши Python
 __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+
+# готовые сборки Windows
+/dist/
+/DropletProcessing.exe
 
 # папки экспериментов (настройки с личными путями, результаты) — в git не храним; в git только настройки
 # и таблица примера experiments/example1 (его результаты — нет: это больше тысячи файлов) и current.py,

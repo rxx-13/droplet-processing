@@ -26,6 +26,7 @@
 
 import logging
 import math
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,9 @@ from openpyxl import load_workbook
 
 log = logging.getLogger(__name__)
 
-PROJECT_DIR = Path(__file__).resolve().parents[2]  # папка проекта: от неё — относительные пути в settings.py
+# Относительные пути в settings.py считаются от папки проекта или от папки exe.
+PROJECT_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+               else Path(__file__).resolve().parents[2])
 
 # Названия колонок: в разных таблицах одна и та же величина называется по-разному.
 COLUMN_NAMES = {

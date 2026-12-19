@@ -14,7 +14,8 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True  # не создавать папки __pycache__
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"  # и в фоновых процессах расчёта кадров
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # чтобы находились папки lib, app и experiments
+root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))  # чтобы находились внешние experiments и модули при запуске из исходников
 
 
 def main() -> int:
@@ -35,5 +36,5 @@ def main() -> int:
 if __name__ == "__main__":
     import multiprocessing
 
-    multiprocessing.freeze_support()  # для будущего exe
+    multiprocessing.freeze_support()  # фоновый процесс из exe сразу начинает расчёт, без открытия окна
     sys.exit(main())
