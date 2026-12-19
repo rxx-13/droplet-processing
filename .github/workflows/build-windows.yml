@@ -55,6 +55,7 @@ jobs:
         with:
           name: DropletProcessing-Windows.zip
           path: dist
+          skip-decompress: true
 
       - name: Publish release
         env:
@@ -69,5 +70,5 @@ jobs:
               gh release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY"
             fi
           else
-            gh release create "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            gh release create "$TAG" "$asset" --repo "$GITHUB_REPOSITORY" --verify-tag --title "DropletProcessing $TAG" --generate-notes
           fi
