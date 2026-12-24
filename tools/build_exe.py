@@ -14,6 +14,15 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "DropletProcessing"
+MARKDOWN_DOCUMENTS = ("README.md", "METHOD.md", "CODE_GUIDE.md", "QUESTIONS.md")
+
+
+def copy_documentation(destination: Path) -> None:
+    """Скопировать Word, Markdown и иллюстрации в папку документации сборки."""
+    shutil.copytree(ROOT / "docx", destination, dirs_exist_ok=True)
+    for name in MARKDOWN_DOCUMENTS:
+        shutil.copy2(ROOT / name, destination / name)
+    shutil.copytree(ROOT / "figures", destination / "figures", dirs_exist_ok=True)
 
 
 def main() -> None:
@@ -57,8 +66,7 @@ def main() -> None:
             shutil.copytree(source / "example1", experiments / "example1", ignore=ignore_cache)
             (experiments / "current.py").write_text(
                 "from experiments.example1 import settings, thresholds\n", encoding="utf-8")
-            shutil.copytree(ROOT / "docx", bundle / "docx")
-            shutil.copytree(ROOT / "figures", bundle / "docx" / "figures", dirs_exist_ok=True)
+            copy_documentation(bundle / "docx")
             shutil.copy2(work / f"{NAME}.exe", bundle)
             archive = shutil.make_archive(str(work / f"{NAME}-Windows"), "zip", root_dir=work, base_dir=NAME)
             archive_path = ROOT / "dist" / f"{NAME}-Windows.zip"
@@ -67,8 +75,7 @@ def main() -> None:
                 experiments.rename(target / "experiments")
             print(archive_path)
 
-        shutil.copytree(ROOT / "docx", target / "docx", dirs_exist_ok=True)
-        shutil.copytree(ROOT / "figures", target / "docx" / "figures", dirs_exist_ok=True)
+        copy_documentation(target / "docx")
         executable = target / f"{NAME}.exe"
         if args.in_place:
             shutil.copy2(work / executable.name, ROOT / executable.name)

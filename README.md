@@ -112,8 +112,8 @@ uv pip install --python .\.venv\Scripts\python.exe "pyinstaller==6.22.3"
 .\.venv\Scripts\python.exe tools\build_exe.py
 ```
 
-Готовая папка `dist\DropletProcessing` содержит `DropletProcessing.exe`, документацию с иллюстрациями в `docx` и
-`experiments` с `example1`. Чтобы перенести приложение на другой компьютер с Windows той же архитектуры,
+Готовая папка `dist\DropletProcessing` содержит `DropletProcessing.exe`, документацию в форматах Markdown и Word
+с иллюстрациями в `docx` и `experiments` с `example1`. Чтобы перенести приложение на другой компьютер с Windows той же архитектуры,
 скопируйте папку целиком. Для запуска достаточно открыть `DropletProcessing.exe`. Python входит в сборку.
 
 Чтобы работать с экспериментами исходного проекта прямо из exe, добавьте ключ `--in-place` к команде сборки.
